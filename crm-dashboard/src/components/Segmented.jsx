@@ -10,8 +10,8 @@ export default function Segmented({ options, value, onChange, className = '', la
   useLayoutEffect(() => {
     const place = (animate) => {
       const btn = wrap.current?.querySelector(`[data-v="${CSS.escape(String(value))}"]`);
-      if (!btn) return;
-      const to = { x: btn.offsetLeft, width: btn.offsetWidth };
+      if (!btn) { gsap.to(ind.current, { opacity: 0, duration: 0.25 }); return; }
+      const to = { x: btn.offsetLeft, width: btn.offsetWidth, opacity: 1 };
       if (!animate || reduced()) { gsap.set(ind.current, to); return; }
       gsap.timeline()
         .to(ind.current, { scaleY: 0.86, duration: 0.15, ease: 'power2.out' })

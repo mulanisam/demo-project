@@ -1,50 +1,91 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import gsap from 'gsap';
 import Segmented from './components/Segmented.jsx';
 import Avatar from './components/Avatar.jsx';
 import * as Ic from './components/Icons.jsx';
 import { reduced } from './components/motion.jsx';
-import { initialCases, people, stages } from './data.js';
+import { Menu, timeAgo } from './components/ui.jsx';
+import CaseForm from './components/CaseForm.jsx';
+import { StoreProvider, useStore, ApiError } from './store.jsx';
 import Cases from './pages/Cases.jsx';
 import Journeys from './pages/Journeys.jsx';
 import Insights from './pages/Insights.jsx';
+import Clients from './pages/Clients.jsx';
+import Knowledge from './pages/Knowledge.jsx';
+import Settings from './pages/Settings.jsx';
 
 const routes = [
   { value: 'cases', label: 'Cases' },
   { value: 'journeys', label: 'Journeys' },
+  { value: 'clients', label: 'Clients' },
+  { value: 'knowledge', label: 'Knowledge' },
   { value: 'insights', label: 'Insights' },
 ];
 const readRoute = () => {
   const [, r, id] = (window.location.hash || '#/cases').split('/');
-  return { page: routes.some((x) => x.value === r) ? r : 'cases', id };
+  return { page: [...routes.map((x) => x.value), 'settings'].includes(r) ? r : 'cases', id: id ? (isNaN(id) ? id : Number(id)) : undefined };
 };
 
-// Seed journey progress for every case from its status.
-function seedJourneys(cases) {
-  const total = stages.reduce((n, s) => n + s.steps.length, 0);
-  const out = {};
-  cases.forEach((c, ci) => {
-    const assigned = {};
-    const done = {};
-    const depth = { new: 2, working: 6, waiting: 9, resolved: total }[c.status] ?? 2;
-    for (let i = 0; i < Math.min(depth + 2, total); i++) {
-      if (i < depth + (c.status === 'new' ? 2 : 1)) assigned[i] = people[(ci * 3 + i) % people.length].id;
-      if (i < depth - (c.status === 'resolved' ? 0 : 1)) done[i] = true;
-    }
-    if (c.id === 'c1') { Object.keys(done).forEach((k) => delete done[k]); done[0] = true; }
-    out[c.id] = { assigned, done };
-  });
-  return out;
+export default function App() {
+  const [me, setMe] = useState(undefined); // undefined = checking, null = signed out
+  const [toast, setToast] = useState(null);
+  const notify = useCallback((msg, kind) => setToast({ msg, kind, k: Date.now() }), []);
+  const [theme, setTheme] = useState(() => document.documentElement.dataset.theme || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem('tendr-theme', theme); } catch { /* private mode */ }
+  }, [theme]);
+
+  useEffect(() => {
+    fetch('/api/me', { credentials: 'same-origin' })
+      .then(async (r) => (r.ok ? setMe({ ...(await r.json()).user, accountUrl: undefined }) : setMe(null)))
+      .catch(() => setMe(null));
+  }, []);
+
+  if (me === undefined) return <div className="boot"><span className="spinner" aria-label="Loading" /></div>;
+  if (me === null) return <SignIn />;
+  return (
+    <StoreProvider me={me} setMe={setMe} notify={notify}>
+      <Shell theme={theme} setTheme={setTheme} notify={notify} />
+      {toast && <Toast key={toast.k} msg={toast.msg} kind={toast.kind} onDone={() => setToast(null)} />}
+    </StoreProvider>
+  );
 }
 
-export default function App() {
+function SignIn() {
+  const ref = useRef(null);
+  const msg = new URLSearchParams(window.location.search).get('signin');
+  useLayoutEffect(() => {
+    if (reduced()) return;
+    const tl = gsap.timeline();
+    tl.from('.signin-card', { y: 40, opacity: 0, scale: 0.96, duration: 1, ease: 'expo.out' })
+      .from('.signin-card > *', { y: 14, opacity: 0, stagger: 0.07, duration: 0.7, ease: 'expo.out' }, 0.15)
+      .from('.signin-orb', { scale: 0, opacity: 0, stagger: 0.12, duration: 1.4, ease: 'elastic.out(1,.6)' }, 0);
+    return () => tl.kill();
+  }, []);
+  const next = window.location.hash ? '/' + window.location.hash : '/';
+  return (
+    <div className="signin" ref={ref}>
+      <span className="signin-orb a" /><span className="signin-orb b" /><span className="signin-orb c" />
+      <div className="signin-card">
+        <div className="brand"><span className="brand-mark"><Ic.Logo /></span>tendr</div>
+        <h1>Welcome back</h1>
+        <p>Sign in to see your cases, clients and team.</p>
+        {msg === 'disabled' && <p className="form-err">This sign-in is switched off. Ask your Tendr admin.</p>}
+        {msg && msg !== 'disabled' && <p className="form-err">Sign-in did not finish ({msg}). Please try again.</p>}
+        <a className="btn-dark big" href={`/auth/login?next=${encodeURIComponent(next)}`}>Sign in</a>
+        <small>Sign-in is handled securely by Keycloak.</small>
+      </div>
+    </div>
+  );
+}
+
+function Shell({ theme, setTheme, notify }) {
+  const s = useStore();
   const [route, setRoute] = useState(readRoute);
-  const [cases, setCases] = useState(initialCases);
-  const [journeys, setJourneys] = useState(() => seedJourneys(initialCases));
-  const [theme, setTheme] = useState(() => document.documentElement.dataset.theme || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
   const [collapsed, setCollapsed] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [toast, setToast] = useState(null);
+  const [newCase, setNewCase] = useState(false);
   const pageRef = useRef(null);
 
   useEffect(() => {
@@ -52,73 +93,92 @@ export default function App() {
     window.addEventListener('hashchange', on);
     return () => window.removeEventListener('hashchange', on);
   }, []);
+  const go = useCallback((page, id) => { window.location.hash = `/${page}${id ? '/' + id : ''}`; }, []);
 
+  // keyboard: "/" search, "n" new case
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    try { localStorage.setItem('tendr-theme', theme); } catch (e) { /* ignore */ }
-  }, [theme]);
+    const k = (e) => {
+      if (e.target.closest('input, textarea, select, [contenteditable]') || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === '/') { e.preventDefault(); setSearchOpen(true); }
+      if (e.key === 'n' && s.can('agent')) { e.preventDefault(); setNewCase(true); }
+    };
+    window.addEventListener('keydown', k);
+    return () => window.removeEventListener('keydown', k);
+  }, [s]);
 
-  // Page transition: heading slides in, scroll to top.
   useLayoutEffect(() => {
     window.scrollTo({ top: 0 });
     if (reduced() || !pageRef.current) return;
-    gsap.fromTo(pageRef.current.querySelector('h1'), { opacity: 0, x: -24 }, { opacity: 1, x: 0, duration: 0.8, ease: 'expo.out' });
+    const h = pageRef.current.querySelector('h1');
+    if (h) gsap.fromTo(h, { opacity: 0, x: -24 }, { opacity: 1, x: 0, duration: 0.8, ease: 'expo.out' });
   }, [route.page, route.id]);
-
-  const go = (page, id) => { window.location.hash = `/${page}${id ? '/' + id : ''}`; };
-  const notify = (msg) => { setToast({ msg, k: Date.now() }); };
 
   const toggleTheme = (t) => {
     if (t === theme) return;
     if (!reduced()) gsap.fromTo('.shell', { opacity: 0.6 }, { opacity: 1, duration: 0.6, ease: 'power2.out' });
     setTheme(t);
   };
-
-  const addCase = () => {
-    const n = cases.length + 1;
-    const c = {
-      id: 'c' + Date.now(), title: ['Sync gaps after migration', 'Login throttled on VPN', 'Tax lines rounding off', 'Slack alerts duplicated'][n % 4],
-      client: ['Oakhaven Co', 'Saltmarsh', 'Quarry Bay', 'Lumenfold'][n % 4], status: 'new', minutes: 0, seed: n * 5, team: 't1', owner: 'p1',
-      budget: 5000, fresh: true, summary: 'Newly opened case — awaiting triage.',
-    };
-    setCases((cs) => [c, ...cs]);
-    setJourneys((j) => ({ ...j, [c.id]: { assigned: {}, done: {} } }));
-    notify(`Opened “${c.title}”`);
-  };
-
-  const me = people[0];
-  const props = { cases, setCases, journeys, setJourneys, go, notify, addCase, routeId: route.id };
+  const props = { go, notify, routeId: route.id, openNewCase: () => setNewCase(true) };
 
   return (
     <>
       <a className="skip" href="#main">Skip to content</a>
       <header className="topbar">
-        <div className="brand"><span className="brand-mark"><Ic.Logo /></span>tendr</div>
+        <a className="brand" href="#/cases"><span className="brand-mark"><Ic.Logo /></span>tendr</a>
         <Segmented className="nav" label="Sections" options={routes} value={route.page} onChange={(v) => go(v)} />
         <div className="top-actions">
-          <button className="icon-btn" aria-label="Search cases" onClick={() => setSearchOpen(true)}><Ic.Search /></button>
-          <button className="icon-btn" aria-label="Notifications, 3 unread" onClick={() => notify('3 cases are past their time allowance')}><Ic.Bell /><span className="dot" /></button>
-          <span className="me"><Avatar seed={me.seed} size={46} title={me.name} /></span>
+          <button className="icon-btn" aria-label="Search cases (/)" onClick={() => setSearchOpen(true)}><Ic.Search /></button>
+          <Bell go={go} />
+          <Menu label="Your account" align="right"
+            trigger={(p) => <button className="me" {...p}><Avatar seed={s.me.seed} size={46} title={s.me.name} /></button>}
+            items={[
+              { label: `${s.me.name} · ${s.me.role}`, onClick: () => go('settings') },
+              { label: 'Settings', onClick: () => go('settings') },
+              { label: 'Change password', onClick: () => { window.location.href = '/auth/login?action=password&next=' + encodeURIComponent('/#/settings'); } },
+              { label: 'Sign out', danger: true, onClick: () => { window.location.href = '/auth/logout'; } },
+            ]} />
         </div>
       </header>
 
       <div className="shell">
         <Rail collapsed={collapsed} setCollapsed={setCollapsed} theme={theme} toggleTheme={toggleTheme}
-          onNew={addCase} onSearch={() => setSearchOpen(true)} go={go} notify={notify} />
+          onNew={() => setNewCase(true)} onSearch={() => setSearchOpen(true)} go={go} canAdd={s.can('agent')} />
         <main id="main" ref={pageRef}>
           {route.page === 'cases' && <Cases key="cases" {...props} />}
           {route.page === 'journeys' && <Journeys key={'j' + (route.id || '')} {...props} />}
+          {route.page === 'clients' && <Clients key={'c' + (route.id || '')} {...props} />}
+          {route.page === 'knowledge' && <Knowledge key="k" {...props} />}
           {route.page === 'insights' && <Insights key="insights" {...props} />}
+          {route.page === 'settings' && <Settings key="settings" {...props} />}
         </main>
       </div>
 
-      {searchOpen && <SearchOverlay cases={cases} onClose={() => setSearchOpen(false)} onPick={(id) => { setSearchOpen(false); go('journeys', id); }} />}
-      {toast && <Toast key={toast.k} msg={toast.msg} onDone={() => setToast(null)} />}
+      {searchOpen && <SearchOverlay onClose={() => setSearchOpen(false)} go={go} />}
+      {newCase && <CaseForm onClose={() => setNewCase(false)} onSaved={() => route.page !== 'cases' && go('cases')} />}
     </>
   );
 }
 
-function Rail({ collapsed, setCollapsed, theme, toggleTheme, onNew, onSearch, go, notify }) {
+function Bell({ go }) {
+  const s = useStore();
+  const [items, setItems] = useState(null);
+  const late = s.cases.filter((c) => c.late).length;
+  return (
+    <Menu label={`Notifications${late ? `, ${late} late cases` : ''}`} align="right"
+      trigger={(p) => (
+        <button className="icon-btn" {...p} onClick={async () => { p.onClick(); try { setItems((await s.activity(8)).activity); } catch { /* shown by store */ } }}>
+          <Ic.Bell />{late > 0 && <span className="dot" />}
+        </button>
+      )}
+      items={[
+        late > 0 && { label: `⚠ ${late} case${late > 1 ? 's are' : ' is'} past the reply time`, onClick: () => go('cases') },
+        ...(items || []).map((a) => ({ label: `${a.user_name || 'Someone'} ${a.action.replace('_', ' ')} ${a.detail ? '“' + a.detail.slice(0, 40) + '”' : ''} · ${timeAgo(a.created_at)}`, onClick: () => (a.entity === 'case' && a.entity_id ? go('journeys', a.entity_id) : go('settings')) })),
+        { label: 'See all activity', onClick: () => go('settings') },
+      ]} />
+  );
+}
+
+function Rail({ collapsed, setCollapsed, theme, toggleTheme, onNew, onSearch, go, canAdd }) {
   const ref = useRef(null);
   const ind = useRef(null);
   const firstTheme = useRef(true);
@@ -138,12 +198,12 @@ function Rail({ collapsed, setCollapsed, theme, toggleTheme, onNew, onSearch, go
         <span style={{ display: 'grid', transform: collapsed ? 'rotate(180deg)' : 'none', transition: 'transform .5s var(--ease)' }}><Ic.ChevronLeft /></span>
       </button>
       <span className="sep" />
-      <button className="rail-btn primary" aria-label="New case" onClick={onNew}><Ic.Plus /></button>
+      {canAdd && <button className="rail-btn primary" aria-label="New case (N)" title="New case (N)" onClick={onNew}><Ic.Plus /></button>}
       <div className="collapsible" style={{ display: collapsed ? 'none' : 'contents' }}>
-        <button className="rail-btn" aria-label="Search" onClick={onSearch}><Ic.Search /></button>
-        <button className="rail-btn" aria-label="Journeys" onClick={() => go('journeys')}><Ic.Flow /></button>
-        <button className="rail-btn" aria-label="Export" onClick={() => notify('Export queued — you’ll get a CSV shortly')}><Ic.Download /></button>
-        <button className="rail-btn" aria-label="Keyboard shortcuts" onClick={() => notify('Press / to search, N for a new case')}><Ic.Keyboard /></button>
+        <button className="rail-btn" aria-label="Search (/)" title="Search (/)" onClick={onSearch}><Ic.Search /></button>
+        <button className="rail-btn" aria-label="Journeys" title="Journeys" onClick={() => go('journeys')}><Ic.Flow /></button>
+        <a className="rail-btn" aria-label="Download cases as CSV" title="Download cases (CSV)" href="/api/export/cases.csv"><Ic.Download /></a>
+        <button className="rail-btn" aria-label="Settings" title="Settings" onClick={() => go('settings')}><Ic.Keyboard /></button>
         <span className="spacer" />
         <div className="theme-sw" role="group" aria-label="Theme">
           <span ref={ind} className="ind" style={{ top: 4 }} />
@@ -155,7 +215,8 @@ function Rail({ collapsed, setCollapsed, theme, toggleTheme, onNew, onSearch, go
   );
 }
 
-function SearchOverlay({ cases, onClose, onPick }) {
+function SearchOverlay({ onClose, go }) {
+  const s = useStore();
   const [q, setQ] = useState('');
   const box = useRef(null);
   const scrim = useRef(null);
@@ -174,33 +235,42 @@ function SearchOverlay({ cases, onClose, onPick }) {
     window.addEventListener('keydown', k);
     return () => window.removeEventListener('keydown', k);
   });
-  const res = useMemo(() => cases.filter((c) => (c.title + c.client).toLowerCase().includes(q.toLowerCase())).slice(0, 8), [q, cases]);
+  const t = q.toLowerCase();
+  const res = useMemo(() => [
+    ...s.cases.filter((c) => (c.title + c.client).toLowerCase().includes(t)).slice(0, 6).map((c) => ({ k: 'c' + c.id, seed: c.seed, title: c.title, sub: `Case · ${c.client}`, go: () => go('journeys', c.id) })),
+    ...s.companies.filter((c) => c.name.toLowerCase().includes(t)).slice(0, 4).map((c) => ({ k: 'o' + c.id, seed: c.id * 3 + 1, title: c.name, sub: 'Client', go: () => go('clients', c.id) })),
+    ...s.contacts.filter((c) => (c.name + c.email + c.phone).toLowerCase().includes(t)).slice(0, 4).map((c) => ({ k: 'p' + c.id, seed: c.id, title: c.name, sub: `Contact · ${c.email || c.phone}`, go: () => go('clients', c.company_id || undefined) })),
+    ...s.articles.filter((a) => a.title.toLowerCase().includes(t)).slice(0, 3).map((a) => ({ k: 'a' + a.id, seed: a.id + 5, title: a.title, sub: 'Knowledge', go: () => go('knowledge') })),
+  ], [t, s, go]);
   return (
     <div className="scrim" ref={scrim} onMouseDown={(e) => e.target === scrim.current && close()}>
-      <div className="search-box" ref={box} role="dialog" aria-label="Search cases">
-        <input autoFocus placeholder="Search cases or clients…" value={q} onChange={(e) => setQ(e.target.value)} />
+      <div className="search-box" ref={box} role="dialog" aria-label="Search">
+        <input autoFocus placeholder="Search cases, clients, contacts, articles…" value={q} onChange={(e) => setQ(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter' && res[0]) { onClose(); res[0].go(); } }} />
         <div className="res">
-          {res.map((c) => (
-            <button key={c.id} onClick={() => onPick(c.id)}>
-              <Avatar seed={c.seed} size={34} />
-              <span><b style={{ fontWeight: 600 }}>{c.title}</b><br /><small style={{ color: 'var(--ink-3)' }}>{c.client}</small></span>
+          {res.map((r) => (
+            <button key={r.k} onClick={() => { onClose(); r.go(); }}>
+              <Avatar seed={r.seed} size={34} />
+              <span><b style={{ fontWeight: 600 }}>{r.title}</b><br /><small style={{ color: 'var(--ink-3)' }}>{r.sub}</small></span>
             </button>
           ))}
-          {!res.length && <p style={{ padding: 12, color: 'var(--ink-3)' }}>No cases match “{q}”.</p>}
+          {!res.length && <p style={{ padding: 12, color: 'var(--ink-3)' }}>Nothing matches “{q}”.</p>}
         </div>
       </div>
     </div>
   );
 }
 
-function Toast({ msg, onDone }) {
+function Toast({ msg, kind, onDone }) {
   const ref = useRef(null);
   useLayoutEffect(() => {
     const tl = gsap.timeline({ onComplete: onDone });
     tl.from(ref.current, { y: 30, opacity: 0, scale: 0.9, duration: 0.6, ease: 'back.out(2)' })
-      .to(ref.current, { y: 20, opacity: 0, duration: 0.35, ease: 'power2.in' }, '+=2.2');
+      .to(ref.current, { y: 20, opacity: 0, duration: 0.35, ease: 'power2.in' }, kind === 'error' ? '+=4' : '+=2.2');
     return () => tl.kill();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  return <div className="toast" ref={ref} role="status">{msg}</div>;
+  return <div className={`toast ${kind === 'error' ? 'error' : ''}`} ref={ref} role={kind === 'error' ? 'alert' : 'status'}>{msg}</div>;
 }
+
+export { ApiError };

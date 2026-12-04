@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Tendr's nightly backup at 02:47 (tendr-backup.sh): sealed dump of database tendr, 30 days, copied to Google Drive.
+     Install (install-mac.sh does this): cp to ~/Library/LaunchAgents/, launchctl bootstrap gui/$(id -u) ... -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>in.tendr.backup</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/samir/Tendr/bin/tendr-backup.sh</string>
+	</array>
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Hour</key>
+		<integer>2</integer>
+		<key>Minute</key>
+		<integer>47</integer>
+	</dict>
+	<key>StandardErrorPath</key>
+	<string>/Users/samir/Tendr/logs/backup.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/samir/Tendr/logs/backup.log</string>
+</dict>
+</plist>
