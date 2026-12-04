@@ -515,3 +515,7 @@ a.btn-dark { color: var(--on-ink); }
   .kcard.dim { opacity: 1; filter: none; }
   .rows, .comments, .history { max-height: none !important; overflow: visible; }
 }
+
+/* ---------- preview build ---------- */
+.preview-bar { display: flex; align-items: center; justify-content: center; gap: 12px; flex-wrap: wrap; padding: 8px max(16px, 5vw); font-size: 13.5px; background: var(--emerald-soft); color: var(--emerald-ink); text-align: center; }
+.preview-bar button { padding: 4px 12px; border-radius: 99px; border: 1px solid currentColor; font-size: 12.5px; font-weight: 600; }

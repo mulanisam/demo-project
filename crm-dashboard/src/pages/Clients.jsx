@@ -7,6 +7,7 @@ import { FormModal, Field, Input, Text, Select, Confirm, Menu, money } from '../
 import CaseForm from '../components/CaseForm.jsx';
 import { useStore } from '../store.jsx';
 import { caseMeta } from './Cases.jsx';
+import { goTo } from '../nav.js';
 
 export default function Clients({ routeId, go }) {
   const s = useStore();
@@ -43,8 +44,8 @@ export default function Clients({ routeId, go }) {
             <h2 id="cl-h">{s.companies.length} clients</h2>
             <div style={{ display: 'flex', gap: 8 }}>
               <Menu label="Export clients" trigger={(p) => <button className="icon-btn" {...p}><Ic.Download /></button>} items={[
-                { label: 'Clients (CSV)', onClick: () => { window.location.href = '/api/export/companies.csv'; } },
-                { label: 'Contacts (CSV)', onClick: () => { window.location.href = '/api/export/contacts.csv'; } },
+                { label: 'Clients (CSV)', onClick: () => { goTo('/api/export/companies.csv'); } },
+                { label: 'Contacts (CSV)', onClick: () => { goTo('/api/export/contacts.csv'); } },
               ]} />
               {canEdit && <button className="btn-dark" onClick={() => setForm({ kind: 'companies', item: {} })}><Ic.Plus /> Client</button>}
             </div>

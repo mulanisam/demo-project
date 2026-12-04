@@ -13,6 +13,7 @@ import Insights from './pages/Insights.jsx';
 import Clients from './pages/Clients.jsx';
 import Knowledge from './pages/Knowledge.jsx';
 import Settings from './pages/Settings.jsx';
+import { goTo, PREVIEW } from './nav.js';
 
 const routes = [
   { value: 'cases', label: 'Cases' },
@@ -35,6 +36,12 @@ export default function App() {
     document.documentElement.dataset.theme = theme;
     try { localStorage.setItem('tendr-theme', theme); } catch { /* private mode */ }
   }, [theme]);
+
+  useEffect(() => {
+    const on = (e) => notify(e.detail);
+    window.addEventListener('tendr:notify', on);
+    return () => window.removeEventListener('tendr:notify', on);
+  }, [notify]);
 
   useEffect(() => {
     fetch('/api/me', { credentials: 'same-origin' })
@@ -123,6 +130,7 @@ function Shell({ theme, setTheme, notify }) {
   return (
     <>
       <a className="skip" href="#main">Skip to content</a>
+      {PREVIEW && <PreviewBar />}
       <header className="topbar">
         <a className="brand" href="#/cases"><span className="brand-mark"><Ic.Logo /></span>tendr</a>
         <Segmented className="nav" label="Sections" options={routes} value={route.page} onChange={(v) => go(v)} />
@@ -134,8 +142,8 @@ function Shell({ theme, setTheme, notify }) {
             items={[
               { label: `${s.me.name} · ${s.me.role}`, onClick: () => go('settings') },
               { label: 'Settings', onClick: () => go('settings') },
-              { label: 'Change password', onClick: () => { window.location.href = '/auth/login?action=password&next=' + encodeURIComponent('/#/settings'); } },
-              { label: 'Sign out', danger: true, onClick: () => { window.location.href = '/auth/logout'; } },
+              { label: 'Change password', onClick: () => { goTo('/auth/login?action=password&next=' + encodeURIComponent('/#/settings')); } },
+              { label: 'Sign out', danger: true, onClick: () => { goTo('/auth/logout'); } },
             ]} />
         </div>
       </header>
@@ -274,3 +282,12 @@ function Toast({ msg, kind, onDone }) {
 }
 
 export { ApiError };
+
+function PreviewBar() {
+  return (
+    <div className="preview-bar" role="note">
+      <span><b>Preview</b> with sample data. Everything works; your changes stay in this browser only.</span>
+      <button onClick={() => import('./preview/mock.js').then((m) => m.resetPreview())}>Reset preview</button>
+    </div>
+  );
+}

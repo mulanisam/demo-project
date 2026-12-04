@@ -8,6 +8,7 @@ import { CountUp, Bar, useReveal, reduced, EASE } from '../components/motion.jsx
 import { Menu, Confirm } from '../components/ui.jsx';
 import CaseForm from '../components/CaseForm.jsx';
 import { useStore } from '../store.jsx';
+import { goTo } from '../nav.js';
 
 gsap.registerPlugin(Flip);
 
@@ -96,7 +97,7 @@ export default function Cases({ go, openNewCase }) {
           <div style={{ display: 'flex', gap: 10 }}>
             {canEdit && <button className="btn-dark" onClick={openNewCase}><Ic.Plus /> New case</button>}
             <Menu label="Export" trigger={(p) => <button className="icon-btn" {...p}><Ic.Share /></button>} items={[
-              { label: 'Download cases (CSV)', onClick: () => { window.location.href = '/api/export/cases.csv'; } },
+              { label: 'Download cases (CSV)', onClick: () => { goTo('/api/export/cases.csv'); } },
               { label: 'Print this page', onClick: () => window.print() },
             ]} />
           </div>
