@@ -6,8 +6,10 @@ import * as Ic from './components/Icons.jsx';
 import { reduced } from './components/motion.jsx';
 import { Menu, timeAgo } from './components/ui.jsx';
 import CaseForm from './components/CaseForm.jsx';
-import { StoreProvider, useStore, ApiError } from './store.jsx';
+import { StoreProvider, useStore, ApiError, api } from './store.jsx';
 import Cases from './pages/Cases.jsx';
+import Leads from './pages/Leads.jsx';
+import Inbox from './pages/Inbox.jsx';
 import Journeys from './pages/Journeys.jsx';
 import Insights from './pages/Insights.jsx';
 import Clients from './pages/Clients.jsx';
@@ -18,6 +20,8 @@ import { Landing, Onboarding } from './pages/Public.jsx';
 import { goTo, PREVIEW } from './nav.js';
 
 const routes = [
+  { value: 'inbox', label: 'Inbox' },
+  { value: 'leads', label: 'Leads' },
   { value: 'cases', label: 'Cases' },
   { value: 'journeys', label: 'Journeys' },
   { value: 'clients', label: 'Clients' },
@@ -169,6 +173,8 @@ function Shell({ theme, setTheme, notify }) {
           onNew={() => setNewCase(true)} onSearch={() => setSearchOpen(true)} go={go} canAdd={s.can('agent')} />
         <main id="main" ref={pageRef}>
           <PlanBanner sub={s.me.subscription} admin={s.can('admin')} go={go} />
+          {route.page === 'inbox' && <Inbox key="inbox" {...props} />}
+          {route.page === 'leads' && <Leads key="leads" {...props} />}
           {route.page === 'cases' && <Cases key="cases" {...props} />}
           {route.page === 'journeys' && <Journeys key={'j' + (route.id || '')} {...props} />}
           {route.page === 'clients' && <Clients key={'c' + (route.id || '')} {...props} />}
@@ -189,16 +195,24 @@ function Bell({ go }) {
   const s = useStore();
   const [items, setItems] = useState(null);
   const late = s.cases.filter((c) => c.late).length;
+  const [inbox, setInbox] = useState(null);
+  useEffect(() => {
+    const get = () => api('GET', '/api/inbox?filter=unread').then((r) => setInbox(r.counts)).catch(() => {});
+    get(); const t = setInterval(get, 30000); return () => clearInterval(t);
+  }, []);
+  const unread = inbox?.unread || 0; const due = inbox?.due || 0;
   return (
-    <Menu label={`Notifications${late ? `, ${late} late cases` : ''}`} align="right"
+    <Menu label={`Notifications${unread ? `, ${unread} unread conversations` : ''}${late ? `, ${late} late cases` : ''}`} align="right"
       trigger={(p) => (
         <button className="icon-btn" {...p} onClick={async () => { p.onClick(); try { setItems((await s.activity(8)).activity); } catch { /* shown by store */ } }}>
-          <Ic.Bell />{late > 0 && <span className="dot" />}
+          <Ic.Bell />{(late > 0 || unread > 0 || due > 0) && <span className="dot" />}
         </button>
       )}
       items={[
+        unread > 0 && { label: `💬 ${unread} conversation${unread > 1 ? 's' : ''} waiting for a reply`, onClick: () => go('inbox') },
+        due > 0 && { label: `⏰ ${due} of your lead follow-ups ${due > 1 ? 'are' : 'is'} due`, onClick: () => go('leads') },
         late > 0 && { label: `⚠ ${late} case${late > 1 ? 's are' : ' is'} past the reply time`, onClick: () => go('cases') },
-        ...(items || []).map((a) => ({ label: `${a.user_name || 'Someone'} ${a.action.replace('_', ' ')} ${a.detail ? '“' + a.detail.slice(0, 40) + '”' : ''} · ${timeAgo(a.created_at)}`, onClick: () => (a.entity === 'case' && a.entity_id ? go('journeys', a.entity_id) : go('settings')) })),
+        ...(items || []).map((a) => ({ label: `${a.user_name || 'Someone'} ${a.action.replace('_', ' ')} ${a.detail ? '“' + a.detail.slice(0, 40) + '”' : ''} · ${timeAgo(a.created_at)}`, onClick: () => (a.entity === 'case' && a.entity_id ? go('journeys', a.entity_id) : a.entity === 'lead' && a.entity_id ? go('inbox', a.entity_id) : go('settings')) })),
         { label: 'See all activity', onClick: () => go('settings') },
       ]} />
   );

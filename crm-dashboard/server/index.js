@@ -9,6 +9,7 @@ import * as billing from './billing.js';
 import { limit, clientIp, valkeyReady } from './ratelimit.js';
 import { seedSample, removeSample } from './seed.js';
 import * as kc from './keycloak.js';
+import { mountLeads } from './leads.js';
 
 const PORT = Number(process.env.PORT || 5190);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -71,7 +72,7 @@ app.use((req, res, next) => {
   res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; form-action 'self'");
   next();
 });
-app.use(express.json({ limit: '200kb' }));
+app.use(express.json({ limit: '200kb', verify: (req, res, buf) => { if (req.url.startsWith('/hooks/')) req.rawBody = buf; } }));
 const wrap = (fn) => async (req, res, next) => {
   try { const out = await fn(req, res); if (out !== undefined && !res.headersSent) res.json(out); }
   catch (e) {
@@ -211,7 +212,7 @@ app.get('/api/bootstrap', wrap(async () => {
       (SELECT count(*) FROM contacts WHERE company_id=c.id)::int contact_count FROM companies c ORDER BY name`),
     contacts: await q('SELECT * FROM contacts ORDER BY name'),
     articles: await q('SELECT * FROM articles ORDER BY pinned DESC, updated_at DESC'),
-    hasSample: !!(await one('SELECT 1 FROM cases WHERE sample UNION ALL SELECT 1 FROM companies WHERE sample LIMIT 1')),
+    hasSample: !!(await one('SELECT 1 FROM cases WHERE sample UNION ALL SELECT 1 FROM companies WHERE sample UNION ALL SELECT 1 FROM leads WHERE sample LIMIT 1')),
   };
 }));
 
@@ -337,6 +338,9 @@ crud('companies', 'companies', [['name', 's'], ['industry', 's'], ['phone', 's']
 crud('contacts', 'contacts', [['name', 's'], ['company_id', 'id'], ['title', 's'], ['email', 's'], ['phone', 's'], ['notes', 'text']], 'agent', 'manager');
 crud('articles', 'articles', [['title', 's'], ['body', 'text'], ['category', 'enum:other|billing|integration|access'], ['status', 'enum:draft|review|published'], ['pinned', 'bool']], 'agent', 'manager');
 crud('teams', 'teams', [['name', 's'], ['description', 's']], 'admin', 'admin');
+
+// ---------- leads, inbox, channels (server/leads.js) ----------
+mountLeads(app, { wrap, need, str, pick, idOrNull, role, ROLE_RANK, appUrl: APP_URL });
 
 // ---------- people (admin): Tendr role + their Keycloak sign-in ----------
 app.post('/api/users', role('admin'), wrap(async (req) => {

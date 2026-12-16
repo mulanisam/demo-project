@@ -1,6 +1,6 @@
 # Tendr — support CRM
 
-A support-desk CRM sold as a service: businesses sign up, get a 14-day free trial and pay for a plan by UPI. The screens use React, Vite and GSAP, and a Node/Express server saves everything in PostgreSQL. Sign-in goes through Keycloak.
+A CRM for leads and support, sold as a service: businesses sign up, get a 14-day free trial and pay for a plan by UPI. The screens use React, Vite and GSAP, and a Node/Express server saves everything in PostgreSQL. Sign-in goes through Keycloak.
 Live at **https://tendr.sohelchicken.in**. It is hosted on the Mac mini next to PoultryBook; see [deploy/README.md](deploy/README.md).
 
 ## SaaS
@@ -13,6 +13,14 @@ Live at **https://tendr.sohelchicken.in**. It is hosted on the Mac mini next to 
 - **Traffic**: Node cluster workers, shared rate limits in Valkey, a pooled database with statement timeouts, and per-business indexes.
 
 ## What it does
+- **Inbox**: every conversation with a lead in one place: WhatsApp messages, logged calls, SMS, emails and private notes.
+  - Filter by unread, mine, or channel, and search names, numbers and messages. New messages appear without reloading.
+  - Reply on WhatsApp from the inbox. After 24 hours without a message from the customer, WhatsApp only allows an approved template, so the composer switches to a template picker.
+  - The lead panel beside the chat sets the stage, owner and next follow-up (1 h, tomorrow, 3 days), and turns the lead into a client.
+- **Leads**: a pipeline board (New → Contacted → Qualified → Quote sent → Won / Lost) with deal values in ₹.
+  - Drag cards between stages or use the `···` menu. Marking a lead lost asks why. Won leads become clients with one click.
+  - KPIs: open leads and follow-ups due, open pipeline value, won this month, and where leads came from in the last 30 days.
+  - A new WhatsApp number writing in becomes a lead by itself, handed out in turn across the team.
 - **Cases**: a kanban board (New → Working → Waiting on client → Resolved).
   - Drag a card between columns, or use the card's `···` menu: open, move on, reopen, edit, delete.
   - Add a case with `+` or the `n` key.
@@ -29,9 +37,10 @@ Live at **https://tendr.sohelchicken.in**. It is hosted on the Mac mini next to 
   - Your profile, avatar and password.
   - **People** (admin): add someone with a temporary password (a Keycloak sign-in), change their role, reset their password, switch them off.
   - **Teams**.
+  - **Channels** (admin): connect the business's own WhatsApp Business number (Meta Cloud API). Tendr shows the webhook address and verify token to paste into Meta, checks the number with Meta, and stores the keys encrypted. Instagram, Facebook, email, SMS and call tracking are listed as coming next.
   - **Data**: CSV exports, and removing or adding the sample data.
   - **Activity**: a log of who changed what.
-- Search with `/`, a bell for late cases and recent activity, light and dark themes, and phone layouts.
+- Search with `/`, a bell for unread conversations, due follow-ups, late cases and recent activity, light and dark themes, and phone layouts.
 
 Roles: **viewer** (read only) < **agent** (create and edit) < **manager** (also delete) < **admin** (also people, teams and sample data).
 Whoever signs a business up is its admin.
@@ -48,6 +57,8 @@ server/keycloak.js  OIDC + Keycloak admin API (users and passwords)
 server/db.js        PostgreSQL pool, per-request business scope (row-level security), migrations
 server/billing.js   plans, trial and renewals, UPI payments, GST invoices
 server/ratelimit.js rate limits shared through Valkey
+server/leads.js     leads, inbox, channels, and the WhatsApp webhook (/hooks/whatsapp/<key>, signed by Meta)
+server/whatsapp.js  WhatsApp Cloud API: send text and templates, read webhooks, encrypted keys
 server/seed.js      sample data (marked as sample, removable in Settings > Data)
 src/                React screens (store.jsx talks to /api)
 deploy/             Mac mini hosting (PoultryBook pattern)

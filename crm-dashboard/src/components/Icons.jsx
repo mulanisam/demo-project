@@ -30,3 +30,6 @@ export const Logo = () => (
     <circle cx="12" cy="12" r="1.8" fill="var(--emerald)" /><circle cx="20" cy="12" r="1.8" fill="var(--coral)" />
   </svg>
 );
+export const Chat = I(<><path d="M5 18.5V7a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H8.5L5 18.5Z" /><path d="M9 9.5h6M9 12.5h4" /></>);
+export const Phone = I(<path d="M7 4h3l1.5 4-2 1.5a10 10 0 0 0 5 5l1.5-2 4 1.5v3a2 2 0 0 1-2 2A15 15 0 0 1 5 6a2 2 0 0 1 2-2Z" />);
+export const Send = I(<path d="M4.5 12 19.5 5l-4 14-3.5-5.5L4.5 12Zm7.5 1.5 7.5-8.5" />);

@@ -217,6 +217,59 @@ const MIGRATIONS = [
    END $d$;
    ALTER TABLE tenants ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
    CREATE POLICY own_business ON tenants USING (id = current_tenant() OR is_platform()) WITH CHECK (id = current_tenant() OR is_platform());`,
+
+  // ---- 3: leads, the all-channel inbox, connected channels (WhatsApp first) ----
+  `CREATE TABLE leads (
+     id SERIAL PRIMARY KEY, tenant_id INT NOT NULL DEFAULT current_tenant() REFERENCES tenants(id) ON DELETE CASCADE,
+     name TEXT NOT NULL, phone TEXT CHECK (phone IS NULL OR phone ~ '^[0-9]{8,15}$'), email TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '',
+     source TEXT NOT NULL DEFAULT 'MANUAL' CHECK (source IN ('MANUAL','WHATSAPP','CALL','SMS','EMAIL','INSTAGRAM','FACEBOOK','WEB','IMPORT')),
+     source_detail TEXT NOT NULL DEFAULT '',
+     stage TEXT NOT NULL DEFAULT 'NEW' CHECK (stage IN ('NEW','CONTACTED','QUALIFIED','QUOTE','WON','LOST')),
+     value BIGINT CHECK (value >= 0), owner_id INT, created_by INT, company_id INT, contact_id INT,
+     next_at TIMESTAMPTZ, next_note TEXT NOT NULL DEFAULT '', lost_reason TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
+     unread INT NOT NULL DEFAULT 0, last_message_at TIMESTAMPTZ, last_inbound_at TIMESTAMPTZ, last_preview TEXT NOT NULL DEFAULT '', last_channel TEXT,
+     sample BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+     stage_changed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+     UNIQUE (tenant_id, id),
+     FOREIGN KEY (tenant_id, owner_id) REFERENCES users (tenant_id, id) ON DELETE SET NULL (owner_id),
+     FOREIGN KEY (tenant_id, created_by) REFERENCES users (tenant_id, id) ON DELETE SET NULL (created_by),
+     FOREIGN KEY (tenant_id, company_id) REFERENCES companies (tenant_id, id) ON DELETE SET NULL (company_id),
+     FOREIGN KEY (tenant_id, contact_id) REFERENCES contacts (tenant_id, id) ON DELETE SET NULL (contact_id)
+   );
+   CREATE UNIQUE INDEX leads_phone ON leads (tenant_id, phone) WHERE phone IS NOT NULL;
+   CREATE INDEX leads_email ON leads (tenant_id, lower(email)) WHERE email <> '';
+   CREATE INDEX leads_stage ON leads (tenant_id, stage, updated_at DESC);
+   CREATE INDEX leads_inbox ON leads (tenant_id, last_message_at DESC) WHERE last_message_at IS NOT NULL;
+   CREATE INDEX leads_next ON leads (tenant_id, next_at) WHERE next_at IS NOT NULL;
+
+   CREATE TABLE messages (
+     id BIGSERIAL PRIMARY KEY, tenant_id INT NOT NULL DEFAULT current_tenant() REFERENCES tenants(id) ON DELETE CASCADE,
+     lead_id INT NOT NULL, channel TEXT NOT NULL CHECK (channel IN ('WHATSAPP','CALL','SMS','EMAIL','INSTAGRAM','FACEBOOK','WEB','NOTE')),
+     direction TEXT NOT NULL CHECK (direction IN ('IN','OUT','NOTE')), kind TEXT NOT NULL DEFAULT 'text', body TEXT NOT NULL DEFAULT '',
+     external_id TEXT, status TEXT NOT NULL DEFAULT 'received' CHECK (status IN ('received','queued','sent','delivered','read','failed','logged')),
+     error TEXT, user_id INT, meta JSONB NOT NULL DEFAULT '{}', sample BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+     FOREIGN KEY (tenant_id, lead_id) REFERENCES leads (tenant_id, id) ON DELETE CASCADE,
+     FOREIGN KEY (tenant_id, user_id) REFERENCES users (tenant_id, id) ON DELETE SET NULL (user_id)
+   );
+   CREATE UNIQUE INDEX messages_external ON messages (tenant_id, channel, external_id) WHERE external_id IS NOT NULL;
+   CREATE INDEX messages_lead ON messages (tenant_id, lead_id, id);
+
+   -- a business's own connected accounts; secrets are sealed (AES-GCM) before they are stored
+   CREATE TABLE channels (
+     id SERIAL PRIMARY KEY, tenant_id INT NOT NULL DEFAULT current_tenant() REFERENCES tenants(id) ON DELETE CASCADE,
+     kind TEXT NOT NULL CHECK (kind IN ('WHATSAPP')), hook_key TEXT NOT NULL UNIQUE, verify_token TEXT NOT NULL,
+     account JSONB NOT NULL DEFAULT '{}', secrets TEXT,
+     status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','CONNECTED','ERROR','OFF')),
+     last_event_at TIMESTAMPTZ, last_error TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+     UNIQUE (tenant_id, kind)
+   );
+
+   DO $d$ DECLARE t text; BEGIN
+     FOREACH t IN ARRAY ARRAY['leads','messages','channels'] LOOP
+       EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY', t);
+       EXECUTE format('CREATE POLICY own_business ON %I USING (tenant_id = current_tenant() OR is_platform()) WITH CHECK (tenant_id = current_tenant() OR is_platform())', t);
+     END LOOP;
+   END $d$;`,
 ];
 
 /**

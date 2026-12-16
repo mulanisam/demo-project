@@ -101,6 +101,8 @@ grep -v "^TENDR_SAMPLE_DATA=" "$ENVFILE" > "$ENVFILE.tmp" && mv "$ENVFILE.tmp" "
 has_var VALKEY_URL || set_var VALKEY_URL "redis://127.0.0.1:6379/3"
 has_var WEB_CONCURRENCY || set_var WEB_CONCURRENCY 2
 has_var PG_POOL_SIZE || set_var PG_POOL_SIZE 10
+# locks the WhatsApp keys each business saves in Settings › Channels (lose it and they re-enter their keys)
+has_var TENDR_DATA_KEY || set_var TENDR_DATA_KEY "$(openssl rand -hex 32)"
 # How businesses pay you (UPI) and what goes on their GST invoices. Edit these in tendr.env, then: tendr.sh restart
 has_var TENDR_UPI_ID || set_var TENDR_UPI_ID ""
 has_var TENDR_UPI_NAME || set_var TENDR_UPI_NAME "Tendr"

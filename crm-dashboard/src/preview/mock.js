@@ -89,6 +89,7 @@ function removeSample() {
   S.cases = S.cases.filter((c) => !c.sample); gone.forEach((id) => delete S.steps[id]);
   S.comments = S.comments.filter((c) => !gone.has(c.case_id));
   for (const t of ['contacts', 'companies', 'articles']) S[t] = S[t].filter((x) => !x.sample);
+  if (S.leads) { const gl = new Set(S.leads.filter((l) => l.sample).map((l) => l.id)); S.leads = S.leads.filter((l) => !l.sample); S.messages = S.messages.filter((x) => !gl.has(x.lead_id)); }
   const su = new Set(S.users.filter((u) => u.sample).map((u) => u.id));
   S.users = S.users.filter((u) => !u.sample);
   S.cases.forEach((c) => { if (su.has(c.owner_id)) c.owner_id = null; });
@@ -140,8 +141,173 @@ const CRUD = {
 const clean = (fields, b) => Object.fromEntries(fields.map(([k, t]) => [k, t === 'id' ? idOrNull(b[k]) : t === 'bool' ? !!b[k]
   : t.startsWith('enum:') ? pick(b[k], t.slice(5).split('|'), t.slice(5).split('|')[0]) : str(b[k], t === 'text' ? 4000 : 200)]));
 
+
+// ---------- leads, inbox, WhatsApp (as server/leads.js; WhatsApp is simulated in the preview) ----------
+const STAGES = ['NEW', 'CONTACTED', 'QUALIFIED', 'QUOTE', 'WON', 'LOST'];
+const SOURCES = ['MANUAL', 'WHATSAPP', 'CALL', 'SMS', 'EMAIL', 'INSTAGRAM', 'FACEBOOK', 'WEB', 'IMPORT'];
+const normalPhone = (v) => { let d = String(v || '').replace(/\D/g, ''); if (d.length === 11 && d.startsWith('0')) d = d.slice(1); if (d.length === 10 && /^[6-9]/.test(d)) d = '91' + d; return /^[0-9]{8,15}$/.test(d) ? d : null; };
+function seedLeads() {
+  S.leads ||= []; S.messages ||= [];
+  if (S.channel === undefined) S.channel = { status: 'CONNECTED', phone_number_id: '100200300', waba_id: '400500', display_phone: '+91 98000 00000 (preview)', verified_name: 'Your business', last_event_at: now() };
+  const staff = S.users.filter((u) => u.sample).map((u) => u.id);
+  const rows = [
+    ['Meera Kulkarni', '919800011101', 'WHATSAPP', 'NEW', 45000, 'Bulk order enquiry', [['IN', 'WHATSAPP', 'Hi, do you deliver to Pune? Need pricing for 200 units.', 35], ['IN', 'WHATSAPP', 'Also need GST invoice.', 33]], 2],
+    ['Arjun Shetty', '919800011102', 'WHATSAPP', 'CONTACTED', 120000, 'Ad: Diwali offer', [['IN', 'WHATSAPP', 'Saw your Diwali offer, is it still on?', 300], ['OUT', 'WHATSAPP', 'Yes! It runs till Sunday. Shall I send the catalogue?', 290], ['IN', 'WHATSAPP', 'Please send', 120]], 1],
+    ['Fatima Sheikh', '919800011103', 'INSTAGRAM', 'NEW', 18000, 'Instagram DM', [['IN', 'INSTAGRAM', 'Price for the gift hamper?', 80]], 1],
+    ['Rohit Verma', '919800011104', 'CALL', 'QUALIFIED', 260000, 'Missed call', [['IN', 'CALL', 'Missed call, 0:00', 1500], ['OUT', 'CALL', 'Called back: wants annual contract for 3 outlets.', 1440]], 0],
+    ['Sneha Pillai', '919800011105', 'EMAIL', 'QUOTE', 340000, 'Website contact form', [['IN', 'EMAIL', 'Requesting a formal quote for 12 months of service.', 4200], ['OUT', 'EMAIL', 'Quote TQ-118 sent, valid 15 days.', 2900]], 0],
+    ['Kabir Malhotra', '919800011106', 'FACEBOOK', 'CONTACTED', 60000, 'Lead form: Winter sale', [['IN', 'FACEBOOK', 'Interested in winter sale bundle', 2000], ['OUT', 'WHATSAPP', 'Thanks Kabir, sharing details on WhatsApp.', 1900]], 0],
+    ['Ishita Rao', '919800011107', 'SMS', 'NEW', 25000, 'Missed-call number', [['IN', 'SMS', 'Pls call me back re: membership', 600]], 1],
+    ['Vikram Joshi', '919800011108', 'WEB', 'QUALIFIED', 180000, 'Pricing page', [], 0],
+    ['Ananya Das', '919800011109', 'WHATSAPP', 'QUOTE', 95000, 'Click-to-WhatsApp ad', [['IN', 'WHATSAPP', 'Can you do 10% off if I pay upfront?', 200], ['OUT', 'WHATSAPP', 'Let me check with my manager and confirm today.', 190]], 0],
+    ['Nikhil Bansal', '919800011110', 'MANUAL', 'WON', 210000, 'Referral', [['OUT', 'CALL', 'Closed on call, advance paid.', 3000]], 0],
+    ['Pooja Menon', '919800011111', 'INSTAGRAM', 'LOST', 40000, 'Instagram DM', [['IN', 'INSTAGRAM', 'Found a cheaper option, thanks', 5000]], 0],
+    ['Siddharth Gupta', '919800011112', 'WHATSAPP', 'CONTACTED', 75000, 'QR at store', [['IN', 'WHATSAPP', 'Hello, I scanned the QR at your store', 1600], ['OUT', 'WHATSAPP', 'Welcome Siddharth! How can we help?', 1590]], 0],
+  ];
+  rows.forEach(([name, phone, source, stage, value, detail, msgs, unread], i) => {
+    const last = msgs[msgs.length - 1]; const lastIn = msgs.filter((x) => x[0] === 'IN').at(-1);
+    const next = ['WON', 'LOST'].includes(stage) ? null : i % 3 === 0 ? ago(60) : i % 3 === 1 ? ago(-1440) : null;
+    const l = { id: nid(), name, phone, email: '', company: '', source, source_detail: detail, stage, value, owner_id: staff.length ? staff[i % staff.length] : S.me,
+      next_at: next, next_note: next ? 'Follow up on price' : '', notes: '', lost_reason: stage === 'LOST' ? 'Price' : '', company_id: null, contact_id: null,
+      unread, last_message_at: last ? ago(last[3]) : null, last_inbound_at: lastIn ? ago(lastIn[3]) : null,
+      last_preview: last ? (last[0] === 'OUT' ? 'You: ' : '') + last[2] : '', last_channel: last ? last[1] : null, sample: true,
+      created_at: ago((msgs[0]?.[3] || 3000) + 10), updated_at: ago(last ? last[3] : 2000), stage_changed_at: ago(last ? last[3] : 2000) };
+    S.leads.push(l);
+    msgs.forEach(([dir, ch, body, mins]) => S.messages.push({ id: nid(), lead_id: l.id, channel: ch, direction: dir, kind: 'text', body, status: dir === 'IN' ? 'received' : ch === 'WHATSAPP' ? 'read' : 'logged', error: null, user_id: dir === 'IN' ? null : l.owner_id, created_at: ago(mins) }));
+  });
+}
+const leadView = (l) => ({ id: l.id, name: l.name, phone: l.phone, email: l.email, company: l.company, source: l.source, source_detail: l.source_detail, stage: l.stage, value: l.value,
+  owner: l.owner_id, company_id: l.company_id, contact_id: l.contact_id, next_at: iso(l.next_at), next_note: l.next_note, notes: l.notes, lost_reason: l.lost_reason, unread: l.unread,
+  last_message_at: iso(l.last_message_at), last_inbound_at: iso(l.last_inbound_at), last_preview: l.last_preview, last_channel: l.last_channel, created_at: iso(l.created_at), updated_at: iso(l.updated_at), sample: l.sample,
+  window_open: !!l.last_inbound_at && now() - l.last_inbound_at < 24 * 3600e3, due: !!l.next_at && l.next_at <= now() && !['WON', 'LOST'].includes(l.stage) });
+const msgView = (m) => ({ ...m, created_at: iso(m.created_at) });
+const TEMPLATES = [{ name: 'follow_up', language: 'en', category: 'MARKETING', body: 'Hi {{1}}, just checking in about {{2}}. Any questions?', params: 2 },
+  { name: 'quote_ready', language: 'en', category: 'UTILITY', body: 'Hi {{1}}, your quote is ready. Reply here to go ahead.', params: 1 }];
+function leadFields(b, cur = {}) {
+  const has = (k) => b[k] !== undefined;
+  const phone = has('phone') ? (b.phone ? normalPhone(b.phone) : null) : cur.phone ?? null;
+  need(!has('phone') || !b.phone || phone, 400, 'That phone number does not look right');
+  const v = has('value') ? (b.value === '' || b.value == null ? null : Math.round(Number(String(b.value).replace(/[,₹\s]/g, '')))) : cur.value ?? null;
+  const when = has('next_at') ? (b.next_at ? new Date(b.next_at).getTime() : null) : cur.next_at ?? null;
+  return { name: str(has('name') ? b.name : cur.name, 120), phone, email: str(has('email') ? b.email : cur.email, 200).toLowerCase(), company: str(has('company') ? b.company : cur.company, 120),
+    source: pick(has('source') ? b.source : cur.source, SOURCES, 'MANUAL'), source_detail: str(has('source_detail') ? b.source_detail : cur.source_detail, 160),
+    stage: pick(has('stage') ? b.stage : cur.stage, STAGES, 'NEW'), value: Number.isFinite(v) && v >= 0 ? v : null, owner_id: has('owner') ? idOrNull(b.owner) : cur.owner_id ?? null,
+    next_at: Number.isFinite(when) ? when : null, next_note: str(has('next_note') ? b.next_note : cur.next_note, 200), notes: str(has('notes') ? b.notes : cur.notes, 4000), lost_reason: cur.lost_reason || '' };
+}
+function leadRoute(method, path, query, b) {
+  let m;
+  const open = (l) => !['WON', 'LOST'].includes(l.stage);
+  const leadOr404 = (id) => { const l = byId(S.leads, id); need(l, 404, 'Lead not found'); return l; };
+  if (path === '/api/leads' && method === 'GET') {
+    const t = str(query.get('q'), 80).toLowerCase(); const cut = now() - 30 * 864e5;
+    const list = S.leads.filter((l) => (STAGES.includes(query.get('stage')) ? l.stage === query.get('stage') : open(l) || l.stage_changed_at > cut)
+      && (!SOURCES.includes(query.get('source')) || l.source === query.get('source')) && (query.get('owner') !== 'me' || l.owner_id === S.me)
+      && (!t || [l.name, l.company, l.email, l.phone].join(' ').toLowerCase().includes(t))).sort((a, c) => c.updated_at - a.updated_at);
+    const month = new Date(); month.setDate(1); month.setHours(0, 0, 0, 0);
+    const won = S.leads.filter((l) => l.stage === 'WON' && l.stage_changed_at >= month.getTime());
+    const src = {}; S.leads.filter((l) => l.created_at > cut).forEach((l) => { src[l.source] ||= { source: l.source, n: 0, won: 0 }; src[l.source].n++; if (l.stage === 'WON') src[l.source].won++; });
+    return { leads: list.map(leadView), totals: { open: S.leads.filter(open).length, open_value: S.leads.filter(open).reduce((a, l) => a + (l.value || 0), 0), won_month: won.length,
+      won_value: won.reduce((a, l) => a + (l.value || 0), 0), due: S.leads.filter((l) => open(l) && l.next_at && l.next_at <= now()).length },
+      bySource: Object.values(src).sort((a, c) => c.n - a.n) };
+  }
+  if (path === '/api/leads' && method === 'POST') {
+    role('agent'); const f = leadFields(b); need(f.name || f.phone || f.email, 400, 'Give the lead a name, phone or email');
+    f.name ||= f.phone ? '+' + f.phone : f.email;
+    if (f.phone) { const dup = S.leads.find((l) => l.phone === f.phone); need(!dup, 409, `${dup?.name} already has this number`); }
+    if (b.owner === undefined) f.owner_id = S.me;
+    const l = { id: nid(), ...f, company_id: null, contact_id: null, unread: 0, last_message_at: null, last_inbound_at: null, last_preview: '', last_channel: null, sample: false, created_at: now(), updated_at: now(), stage_changed_at: now() };
+    S.leads.push(l); log('lead', l.id, 'created', l.name); return { lead: leadView(l) };
+  }
+  if ((m = path.match(/^\/api\/leads\/(\d+)$/))) {
+    const l = leadOr404(m[1]);
+    if (method === 'GET') return { lead: leadView(l), messages: S.messages.filter((x) => x.lead_id === l.id).sort((a, c) => a.id - c.id).slice(-300).map(msgView) };
+    if (method === 'PUT') {
+      role('agent'); const f = leadFields(b, l); need(f.name, 400, 'Name is required');
+      if (f.phone && f.phone !== l.phone) { const dup = S.leads.find((x) => x.phone === f.phone && x !== l); need(!dup, 409, `${dup?.name} already has this number`); }
+      if (f.stage !== l.stage) l.stage_changed_at = now();
+      Object.assign(l, f, { updated_at: now() }); log('lead', l.id, 'edited', l.name); return { lead: leadView(l) };
+    }
+    if (method === 'DELETE') { role('manager'); S.leads = S.leads.filter((x) => x !== l); S.messages = S.messages.filter((x) => x.lead_id !== l.id); log('lead', l.id, 'deleted', l.name); return { ok: true }; }
+  }
+  if ((m = path.match(/^\/api\/leads\/(\d+)\/stage$/))) {
+    role('agent'); const l = leadOr404(m[1]); const st = pick(b.stage, STAGES, null); need(st, 400, 'Unknown stage');
+    if (st !== l.stage) { log('lead', l.id, 'moved', `${l.name} → ${st.toLowerCase()}`); l.stage_changed_at = now(); }
+    Object.assign(l, { stage: st, lost_reason: st === 'LOST' ? str(b.lost_reason, 200) : '', updated_at: now() }); if (!open(l)) l.next_at = null;
+    return { lead: leadView(l) };
+  }
+  if ((m = path.match(/^\/api\/leads\/(\d+)\/read$/))) { const l = leadOr404(m[1]); l.unread = 0; return { lead: leadView(l) }; }
+  if ((m = path.match(/^\/api\/leads\/(\d+)\/convert$/))) {
+    role('agent'); const l = leadOr404(m[1]); need(!l.company_id, 409, 'This lead is already a client');
+    const co = { id: nid(), name: l.company || l.name, industry: '', email: l.email, phone: l.phone ? '+' + l.phone : '', website: '', address: '', notes: `From lead #${l.id}`, sample: false };
+    S.companies.push(co); const ct = { id: nid(), company_id: co.id, name: l.name, title: '', email: l.email, phone: co.phone, notes: '', sample: false }; S.contacts.push(ct);
+    if (l.stage !== 'WON') l.stage_changed_at = now();
+    Object.assign(l, { company_id: co.id, contact_id: ct.id, stage: 'WON', next_at: null, updated_at: now() }); log('lead', l.id, 'converted', `${l.name} → client ${co.name}`);
+    return { lead: leadView(l), company: co, contact: ct };
+  }
+  if (path === '/api/inbox') {
+    const t = str(query.get('q'), 80).toLowerCase(); const f = query.get('filter'); const ch = query.get('channel');
+    const threads = S.leads.filter((l) => l.last_message_at && (!ch || l.last_channel === ch) && (f !== 'unread' || l.unread > 0) && (f !== 'mine' || l.owner_id === S.me)
+      && (!t || [l.name, l.phone, l.last_preview].join(' ').toLowerCase().includes(t))).sort((a, c) => c.last_message_at - a.last_message_at).slice(0, 60);
+    const by = {}; S.leads.filter((l) => l.last_message_at).forEach((l) => { by[l.last_channel] = (by[l.last_channel] || 0) + 1; });
+    return { threads: threads.map(leadView), counts: { unread: S.leads.filter((l) => l.unread > 0).length, mine_unread: S.leads.filter((l) => l.unread > 0 && l.owner_id === S.me).length,
+      due: S.leads.filter((l) => open(l) && l.next_at && l.next_at <= now() && l.owner_id === S.me).length },
+      byChannel: Object.entries(by).map(([channel, n]) => ({ channel, n })), whatsapp: S.channel ? S.channel.status : 'NONE' };
+  }
+  if ((m = path.match(/^\/api\/leads\/(\d+)\/messages$/))) {
+    const l = leadOr404(m[1]);
+    if (method === 'GET') { const after = Number(query.get('after')) || 0; return { lead: leadView(l), messages: S.messages.filter((x) => x.lead_id === l.id && x.id > after).sort((a, c) => a.id - c.id).map(msgView),
+      statuses: S.messages.filter((x) => x.lead_id === l.id && x.id <= after && x.direction === 'OUT' && x.channel === 'WHATSAPP').slice(-20).map((x) => ({ id: x.id, status: x.status, error: x.error })) }; }
+    role('agent'); const ch = pick(b.channel, ['WHATSAPP', 'NOTE', 'CALL', 'EMAIL', 'SMS'], null); need(ch, 400, 'Pick how to reply');
+    const body = str(b.body, 4000); let msg;
+    if (ch !== 'WHATSAPP') {
+      need(body, 400, ch === 'NOTE' ? 'Write the note first' : 'Say what was said');
+      msg = { id: nid(), lead_id: l.id, channel: ch, direction: ch === 'NOTE' ? 'NOTE' : 'OUT', kind: 'text', body, status: 'logged', error: null, user_id: S.me, created_at: now() };
+    } else {
+      need(l.phone, 400, 'This lead has no mobile number for WhatsApp'); need(S.channel, 409, 'Connect WhatsApp first in Settings › Channels');
+      const tpl = b.template && b.template.name ? TEMPLATES.find((x) => x.name === b.template.name) : null;
+      need(tpl || body, 400, 'Write the message first');
+      need(tpl || leadView(l).window_open, 409, 'More than 24 hours since they last wrote: WhatsApp only allows an approved template now.');
+      const ps = (b.template?.params || []).map((x) => str(x, 300));
+      msg = { id: nid(), lead_id: l.id, channel: 'WHATSAPP', direction: 'OUT', kind: tpl ? 'template' : 'text', body: tpl ? tpl.body.replace(/\{\{(\d+)\}\}/g, (_, n) => ps[n - 1] || '') : body, status: 'sent', error: null, user_id: S.me, created_at: now() };
+      // the preview pretends the customer's phone got it, read it and, the first time, wrote back
+      const id = msg.id;
+      setTimeout(() => { const x = S.messages.find((y) => y.id === id); if (x) { x.status = 'delivered'; save(); } }, 1500);
+      setTimeout(() => {
+        const x = S.messages.find((y) => y.id === id); if (!x) return; x.status = 'read';
+        if (!l.previewReplied) {
+          l.previewReplied = true;
+          S.messages.push({ id: nid(), lead_id: l.id, channel: 'WHATSAPP', direction: 'IN', kind: 'text', body: 'Thanks! 👍 (an automatic reply in this preview)', status: 'received', error: null, user_id: null, created_at: now() });
+          Object.assign(l, { last_message_at: now(), last_inbound_at: now(), last_preview: 'Thanks! 👍', last_channel: 'WHATSAPP', unread: (l.unread || 0) + 1 });
+        }
+        save();
+      }, 4000);
+    }
+    S.messages.push(msg);
+    Object.assign(l, { last_message_at: msg.created_at, last_preview: (msg.direction === 'NOTE' ? 'Note: ' : 'You: ') + msg.body.slice(0, 130), last_channel: ch, unread: 0, updated_at: now() });
+    if (l.stage === 'NEW' && msg.direction === 'OUT') { l.stage = 'CONTACTED'; l.stage_changed_at = now(); }
+    return { lead: leadView(l), message: msgView(msg) };
+  }
+  const chView = () => ({ kind: 'WHATSAPP', status: S.channel.status, last_event_at: iso(S.channel.last_event_at), last_error: null,
+    webhook_url: 'https://tendr.sohelchicken.in/hooks/whatsapp/preview-key', verify_token: 'preview-verify-token', phone_number_id: S.channel.phone_number_id || '',
+    waba_id: S.channel.waba_id || '', display_phone: S.channel.display_phone || '', verified_name: S.channel.verified_name || '', has_token: !!S.channel.phone_number_id, has_app_secret: !!S.channel.phone_number_id });
+  if (path === '/api/channels') { role('admin'); return { channels: S.channel ? [chView()] : [] }; }
+  if (path === '/api/channels/whatsapp') {
+    role('admin');
+    if (method === 'POST') { S.channel ||= { status: 'PENDING' }; return { channel: chView() }; }
+    if (method === 'PUT') {
+      const pn = str(b.phone_number_id, 40).replace(/\D/g, ''); need(pn, 400, 'Phone number ID is required (WhatsApp Manager › API setup)');
+      S.channel = { ...(S.channel || {}), status: 'CONNECTED', phone_number_id: pn, waba_id: str(b.waba_id, 40).replace(/\D/g, ''), display_phone: '+91 98000 00000 (preview)', verified_name: 'Your business' };
+      return { channel: chView() };
+    }
+    if (method === 'DELETE') { S.channel = null; return { ok: true }; }
+  }
+  if (path === '/api/channels/whatsapp/templates') { need(S.channel, 409, 'Connect WhatsApp first'); return { templates: TEMPLATES }; }
+  return undefined;
+}
+
 function route(method, path, query, b) {
   let m;
+  if (path.startsWith('/api/leads') || path === '/api/inbox' || path.startsWith('/api/channels')) { const r = leadRoute(method, path, query, b); if (r !== undefined) return r; }
   const caseOr404 = (id) => { const c = byId(S.cases, id); need(c, 404, 'Case not found'); return c; };
   if (path === '/api/health') return { ok: true };
   if (path === '/api/me') {
@@ -161,7 +327,7 @@ function route(method, path, query, b) {
         case_count: S.cases.filter((x) => x.company_id === c.id).length, contact_count: S.contacts.filter((x) => x.company_id === c.id).length })),
       contacts: [...S.contacts].sort((a, b2) => a.name.localeCompare(b2.name)),
       articles: [...S.articles].sort((a, b2) => (b2.pinned - a.pinned) || b2.updated_at - a.updated_at).map((a) => ({ ...a, updated_at: iso(a.updated_at) })),
-      hasSample: S.cases.some((c) => c.sample) || S.companies.some((c) => c.sample) };
+      hasSample: S.cases.some((c) => c.sample) || S.companies.some((c) => c.sample) || (S.leads || []).some((l) => l.sample) };
   }
   if (path === '/api/cases' && method === 'POST') {
     role('agent'); const f = caseFields(b);
@@ -260,7 +426,7 @@ function route(method, path, query, b) {
   if (path === '/api/activity') return { activity: S.activity.slice(-Math.min(200, Number(query.get('limit')) || 30)).reverse().map(actView) };
   if (path === '/api/admin/sample') {
     role('admin');
-    if (b.action === 'remove') { removeSample(); log('system', null, 'removed_sample'); } else { if (!S.cases.some((c) => c.sample)) seedSample(); log('system', null, 'added_sample'); }
+    if (b.action === 'remove') { removeSample(); log('system', null, 'removed_sample'); } else { if (!S.cases.some((c) => c.sample)) seedSample(); if (!(S.leads || []).some((l) => l.sample)) seedLeads(); log('system', null, 'added_sample'); }
     return { ok: true };
   }
   throw new E(404, 'Not found');
@@ -269,6 +435,7 @@ function route(method, path, query, b) {
 export function installPreview() {
   try { S = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch { S = null; }
   if (!S || !S.users) { seed(); save(); }
+  if (!S.leads) { seedLeads(); save(); }
   const real = window.fetch.bind(window);
   window.fetch = async (input, init = {}) => {
     const url = new URL(typeof input === 'string' ? input : input.url, window.location.href);

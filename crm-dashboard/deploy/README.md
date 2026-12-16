@@ -50,6 +50,7 @@ Then open https://tendr.sohelchicken.in. Sign in with the details in `~/Tendr/fi
 - **Plans and prices** (Starter ₹499, Growth ₹1,299, Pro ₹2,999 a month, before GST, to start with) are edited in the console → Plans. Limits on team members and clients, and CSV export, are per plan.
 - **Lifecycle:** TRIAL (14 days) → ACTIVE while paid → PAST_DUE (7 more days, still works, banner shown) → READ_ONLY (can see and export, not change). You can change any business's status, plan or dates in the console.
 - **UPI and invoice details** live in `tendr.env`: `TENDR_UPI_ID`, `TENDR_UPI_NAME`, `TENDR_SELLER_NAME`, `TENDR_SELLER_ADDRESS`, `TENDR_SELLER_GSTIN`, `TENDR_SELLER_EMAIL`. Restart after changing them.
+- **WhatsApp** is set up by each business itself, in Settings → Channels, with its own Meta app and WhatsApp Business number. Meta sends messages to `https://tendr.sohelchicken.in/hooks/whatsapp/<key>`, through the same tunnel; nothing else needs opening. The keys are locked with `TENDR_DATA_KEY` in `tendr.env` (made by the installer). Keep that value: if it changes, every business has to paste its WhatsApp keys again.
 - **Super admin** = the Keycloak sign-ins listed in `TENDR_PLATFORM_SUBS` (set by `setup-keycloak.sh` for the owner email you gave the installer).
 - **People:** in each business, Settings → People → *Person* gives someone a sign-in with a temporary password and a role.
 - **Restore** (to the same database):

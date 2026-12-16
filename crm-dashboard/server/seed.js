@@ -88,6 +88,37 @@ export async function seedSample(byUserId = null) {
       await c.q('INSERT INTO articles (title, body, category, status, pinned, owner_id, sample) VALUES ($1,$2,$3,$4,$5,$6,true)',
         [t, `Step-by-step guide: ${t.toLowerCase()}.`, cat, s, p, uids[(i * 2) % uids.length]]);
     }
+
+    // leads and their conversations, so the Leads board and the Inbox have something in them
+    const sampleLeads = [
+      ['Meera Kulkarni', '919800011101', 'WHATSAPP', 'NEW', 45000, 'Bulk order enquiry', [['IN', 'WHATSAPP', 'Hi, do you deliver to Pune? Need pricing for 200 units.', 35], ['IN', 'WHATSAPP', 'Also need GST invoice.', 33]], 2, 34],
+      ['Arjun Shetty', '919800011102', 'WHATSAPP', 'CONTACTED', 120000, 'Ad: Diwali offer', [['IN', 'WHATSAPP', 'Saw your Diwali offer, is it still on?', 300], ['OUT', 'WHATSAPP', 'Yes! It runs till Sunday. Shall I send the catalogue?', 290], ['IN', 'WHATSAPP', 'Please send', 120]], 1, 120],
+      ['Fatima Sheikh', '919800011103', 'INSTAGRAM', 'NEW', 18000, 'Instagram DM', [['IN', 'INSTAGRAM', 'Price for the gift hamper?', 80]], 1, 80],
+      ['Rohit Verma', '919800011104', 'CALL', 'QUALIFIED', 260000, 'Missed call', [['IN', 'CALL', 'Missed call, 0:00', 1500], ['OUT', 'CALL', 'Called back: wants annual contract for 3 outlets.', 1440]], 0, null],
+      ['Sneha Pillai', '919800011105', 'EMAIL', 'QUOTE', 340000, 'Website contact form', [['IN', 'EMAIL', 'Requesting a formal quote for 12 months of service.', 4200], ['OUT', 'EMAIL', 'Quote TQ-118 sent, valid 15 days.', 2900]], 0, null],
+      ['Kabir Malhotra', '919800011106', 'FACEBOOK', 'CONTACTED', 60000, 'Lead form: Winter sale', [['IN', 'FACEBOOK', 'Interested in winter sale bundle', 2000], ['OUT', 'WHATSAPP', 'Thanks Kabir, sharing details on WhatsApp.', 1900]], 0, null],
+      ['Ishita Rao', '919800011107', 'SMS', 'NEW', 25000, 'Missed-call number', [['IN', 'SMS', 'Pls call me back re: membership', 600]], 1, 600],
+      ['Vikram Joshi', '919800011108', 'WEB', 'QUALIFIED', 180000, 'Pricing page', [], 0, null],
+      ['Ananya Das', '919800011109', 'WHATSAPP', 'QUOTE', 95000, 'Click-to-WhatsApp ad', [['IN', 'WHATSAPP', 'Can you do 10% off if I pay upfront?', 200], ['OUT', 'WHATSAPP', 'Let me check with my manager and confirm today.', 190]], 0, null],
+      ['Nikhil Bansal', '919800011110', 'MANUAL', 'WON', 210000, 'Referral from Raj Iyer', [['OUT', 'CALL', 'Closed on call, advance paid.', 3000]], 0, null],
+      ['Pooja Menon', '919800011111', 'INSTAGRAM', 'LOST', 40000, 'Instagram DM', [['IN', 'INSTAGRAM', 'Found a cheaper option, thanks', 5000]], 0, null],
+      ['Siddharth Gupta', '919800011112', 'WHATSAPP', 'CONTACTED', 75000, 'QR at store', [['IN', 'WHATSAPP', 'Hello, I scanned the QR at your store', 1600], ['OUT', 'WHATSAPP', 'Welcome Siddharth! How can we help?', 1590]], 0, null],
+    ];
+    for (const [i, [name, phone, source, stage, value, detail, msgs, unread, lastIn]] of sampleLeads.entries()) {
+      const lastM = msgs[msgs.length - 1];
+      const nextAt = ['WON', 'LOST'].includes(stage) ? null : i % 3 === 0 ? ago(60) : i % 3 === 1 ? ago(-1440) : null;
+      const { id } = await c.one(`INSERT INTO leads (name, phone, source, source_detail, stage, value, owner_id, next_at, next_note, unread,
+        last_message_at, last_inbound_at, last_preview, last_channel, lost_reason, sample, created_at, stage_changed_at, updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,true,$16,$17,$17) RETURNING id`,
+        [name, phone, source, detail, stage, value, uids[i % uids.length], nextAt, nextAt ? 'Follow up on price' : '', unread,
+          lastM ? ago(lastM[3]) : null, lastIn != null ? ago(lastIn) : msgs.filter((m) => m[0] === 'IN').length ? ago(msgs.filter((m) => m[0] === 'IN').at(-1)[3]) : null,
+          lastM ? (lastM[0] === 'OUT' ? 'You: ' : '') + lastM[2].slice(0, 130) : '', lastM ? lastM[1] : null, stage === 'LOST' ? 'Price' : '',
+          ago((msgs[0]?.[3] || 3000) + 10), ago(lastM ? lastM[3] : 2000)]);
+      for (const [dir, ch, body, mins] of msgs) {
+        await c.q(`INSERT INTO messages (lead_id, channel, direction, body, status, user_id, sample, created_at) VALUES ($1,$2,$3,$4,$5,$6,true,$7)`,
+          [id, ch, dir, body, dir === 'IN' ? 'received' : ch === 'WHATSAPP' ? 'read' : 'logged', dir === 'IN' ? null : uids[i % uids.length], ago(mins)]);
+      }
+    }
     await c.q("INSERT INTO meta (key, value) VALUES ('sample_seeded', now()::text) ON CONFLICT (tenant_id, key) DO UPDATE SET value=EXCLUDED.value");
   });
   return true;
@@ -95,7 +126,7 @@ export async function seedSample(byUserId = null) {
 
 export async function removeSample() {
   await tx(async (c) => {
-    for (const t of ['cases', 'contacts', 'companies', 'articles']) await c.q(`DELETE FROM ${t} WHERE sample`);
+    for (const t of ['leads', 'cases', 'contacts', 'companies', 'articles']) await c.q(`DELETE FROM ${t} WHERE sample`);
     await c.q('DELETE FROM users WHERE sample');
     await c.q("DELETE FROM teams WHERE name IN ('Team Cedar','Team Slate','Team Ember') AND NOT EXISTS (SELECT 1 FROM cases WHERE team_id=teams.id)");
   });

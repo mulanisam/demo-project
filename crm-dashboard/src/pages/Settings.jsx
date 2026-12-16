@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import Avatar from '../components/Avatar.jsx';
 import Segmented from '../components/Segmented.jsx';
 import Subscription from './Subscription.jsx';
+import Channels from './Channels.jsx';
 import * as Ic from '../components/Icons.jsx';
 import { useReveal } from '../components/motion.jsx';
 import { FormModal, Field, Input, Select, Confirm, timeAgo } from '../components/ui.jsx';
@@ -17,7 +18,7 @@ const ROLES = [
 export default function Settings({ routeId }) {
   const s = useStore();
   const scope = useReveal([]);
-  const tabs = [{ value: 'profile', label: 'Profile' }, ...(s.can('admin') ? [{ value: 'people', label: 'People' }, { value: 'teams', label: 'Teams' }] : []),
+  const tabs = [{ value: 'profile', label: 'Profile' }, ...(s.can('admin') ? [{ value: 'people', label: 'People' }, { value: 'teams', label: 'Teams' }, { value: 'channels', label: 'Channels' }] : []),
     ...(s.can('admin') && s.me.subscription ? [{ value: 'subscription', label: 'Subscription' }] : []),
     { value: 'data', label: 'Data' }, { value: 'activity', label: 'Activity' }];
   const [tab, setTab] = useState(() => (tabs.some((t) => t.value === routeId) ? routeId : 'profile'));
@@ -29,6 +30,7 @@ export default function Settings({ routeId }) {
       {tab === 'profile' && <Profile key="p" />}
       {tab === 'people' && <People key="u" />}
       {tab === 'teams' && <Teams key="t" />}
+      {tab === 'channels' && <Channels key="ch" />}
       {tab === 'subscription' && <Subscription key="b" />}
       {tab === 'data' && <Data key="d" />}
       {tab === 'activity' && <Activity key="a" />}
