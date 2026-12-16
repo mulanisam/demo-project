@@ -81,6 +81,13 @@ export function StoreProvider({ me, setMe, notify, children }) {
     saveMe: (f) => run(async () => { const { user } = await api('PUT', '/api/me', f); setMe((m) => ({ ...m, ...user })); patch('users', (l) => upsert(l, user)); return user; }, 'Profile saved'),
     reports: (days) => api('GET', `/api/reports?days=${days}`),
     activity: (limit = 30) => api('GET', `/api/activity?limit=${limit}`),
+    // subscription (business admin)
+    refreshMe: async () => { const r = await api('GET', '/api/me'); if (r.user) setMe({ ...r.user, platform: r.platform, subscription: r.subscription }); return r; },
+    billing: () => api('GET', '/api/billing').catch((e) => { notify(e.message, 'error'); throw e; }),
+    startPayment: (plan, period) => run(() => api('POST', '/api/billing/upi', { plan, period })),
+    sendUtr: (id, utr) => api('POST', `/api/billing/upi/${id}/paid`, { utr }),
+    cancelPayment: (id) => run(() => api('POST', `/api/billing/upi/${id}/cancel`), 'Payment cancelled'),
+    invoice: (id) => run(() => api('GET', `/api/billing/invoices/${id}`)),
     sample: (action) => run(async () => { await api('POST', '/api/admin/sample', { action }); await reload(); }, action === 'remove' ? 'Sample data removed' : 'Sample data added'),
     clearFresh: () => patch('cases', (l) => l.map((c) => (c.fresh ? { ...c, fresh: false } : c))),
   // eslint-disable-next-line react-hooks/exhaustive-deps

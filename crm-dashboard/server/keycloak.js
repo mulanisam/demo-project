@@ -15,12 +15,12 @@ const adminBase = `${INTERNAL}/admin/realms/${REALM}`;
 export const b64url = (b) => Buffer.from(b).toString('base64url');
 export const randomId = (n = 32) => crypto.randomBytes(n).toString('base64url');
 
-export function authorizeUrl({ redirectUri, state, nonce, verifier, action }) {
+export function authorizeUrl({ redirectUri, state, nonce, verifier, action, prompt }) {
   const u = new URL(`${publicBase}/auth`);
   u.search = new URLSearchParams({
     client_id: CLIENT_ID, response_type: 'code', scope: 'openid email profile', redirect_uri: redirectUri, state, nonce,
     code_challenge: b64url(crypto.createHash('sha256').update(verifier).digest()), code_challenge_method: 'S256',
-    ...(action ? { kc_action: action } : {}),
+    ...(action ? { kc_action: action } : {}), ...(prompt ? { prompt } : {}),
   }).toString();
   return u.toString();
 }
@@ -93,10 +93,6 @@ export async function createSignIn({ name, email, password }) {
     credentials: [{ type: 'password', value: password, temporary: true }],
   });
   return r.headers.get('location').split('/').pop();
-}
-export async function findSignIn(email) {
-  const r = await admin('GET', `/users?email=${encodeURIComponent(email)}&exact=true`);
-  return (await r.json())[0]?.id || null;
 }
 export const updateSignIn = (sub, { name, enabled }) => admin('PUT', `/users/${sub}`, { ...(name ? splitName(name) : {}), ...(enabled !== undefined ? { enabled } : {}) });
 export const resetPassword = (sub, password) => admin('PUT', `/users/${sub}/reset-password`, { type: 'password', value: password, temporary: true });

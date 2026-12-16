@@ -2,7 +2,11 @@ import express from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { pool, q, one, tx, log, migrate, STEP_COUNT } from './db.js';
+import cluster from 'node:cluster';
+import os from 'node:os';
+import { pool, q, one, tx, log, migrate, withTenant, withPlatform, STEP_COUNT } from './db.js';
+import * as billing from './billing.js';
+import { limit, clientIp, valkeyReady } from './ratelimit.js';
 import { seedSample, removeSample } from './seed.js';
 import * as kc from './keycloak.js';
 
@@ -80,10 +84,12 @@ const wrap = (fn) => async (req, res, next) => {
 
 // ---------- sign-in through Keycloak ----------
 const redirectUri = `${APP_URL}/auth/callback`;
+app.use('/auth', limit('auth', Number(process.env.RATE_AUTH_PER_MIN || 40), 60, clientIp));
 app.get('/auth/login', (req, res) => {
   const st = { state: kc.randomId(), nonce: kc.randomId(), verifier: kc.randomId(48), next: str(req.query.next, 200).startsWith('/') ? str(req.query.next, 200) : '/' };
   res.setHeader('Set-Cookie', cookie('tendr_oidc', seal(st), 600));
-  res.redirect(kc.authorizeUrl({ redirectUri, ...st, action: req.query.action === 'password' ? 'UPDATE_PASSWORD' : undefined }));
+  res.redirect(kc.authorizeUrl({ redirectUri, ...st, action: req.query.action === 'password' ? 'UPDATE_PASSWORD' : undefined,
+    prompt: req.query.action === 'signup' ? 'create' : undefined }));
 });
 app.get('/auth/callback', wrap(async (req, res) => {
   const st = unseal(cookies(req).tendr_oidc || '');
@@ -95,22 +101,14 @@ app.get('/auth/callback', wrap(async (req, res) => {
   const claims = await kc.verifyIdToken(tokens.id_token, st.nonce);
   const email = str(claims.email || claims.preferred_username, 200).toLowerCase();
   const name = str(claims.name || [claims.given_name, claims.family_name].filter(Boolean).join(' ') || email, 80);
-  const user = await tx(async (c) => {
-    let u = await c.one('SELECT * FROM users WHERE sub=$1', [claims.sub]);
-    if (!u) u = await c.one('UPDATE users SET sub=$1 WHERE lower(email)=$2 AND sub IS NULL AND NOT sample RETURNING *', [claims.sub, email]);
-    if (!u) {
-      // the very first person to sign in owns Tendr; anyone else made outside Tendr starts read-only
-      const first = !(await c.one('SELECT 1 FROM users WHERE sub IS NOT NULL LIMIT 1'));
-      u = await c.one('INSERT INTO users (sub, name, email, role, title, seed) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *',
-        [claims.sub, name, email, first ? 'admin' : 'viewer', first ? 'Owner' : '', Math.floor(Math.random() * 18)]);
-    }
-    return u;
-  });
-  if (!user.active) return res.redirect(kc.logoutUrl({ idToken: tokens.id_token, redirectUri: `${APP_URL}/?signin=disabled` }));
+  // a sign-in belongs to one business (users.sub); a new sign-in has none yet and is asked to create it
+  const user = await withPlatform(() => one('SELECT * FROM users WHERE sub=$1', [claims.sub]));
+  if (user && !user.active) return res.redirect(kc.logoutUrl({ idToken: tokens.id_token, redirectUri: `${APP_URL}/?signin=disabled` }));
   const sid = kc.randomId();
-  await q(`INSERT INTO sessions (id, user_id, id_token, expires_at) VALUES ($1,$2,$3, now() + interval '${SESSION_DAYS} days')`, [sid, user.id, tokens.id_token]);
+  await q(`INSERT INTO sessions (id, user_id, sub, email, name, id_token, expires_at) VALUES ($1,$2,$3,$4,$5,$6, now() + interval '${SESSION_DAYS} days')`,
+    [sid, user?.id ?? null, claims.sub, email, name, tokens.id_token]);
   await q('DELETE FROM sessions WHERE expires_at < now()');
-  await log(user.id, 'user', user.id, 'signed_in');
+  if (user) await withTenant(user.tenant_id, () => log(user.id, 'user', user.id, 'signed_in'));
   res.setHeader('Set-Cookie', [clearState, cookie('tendr_session', sid, SESSION_DAYS * 86400)]);
   res.redirect(st.next || '/');
 }));
@@ -126,19 +124,70 @@ app.use('/api', (req, res, next) => {
   if (!['GET', 'HEAD'].includes(req.method) && req.get('X-Tendr') !== '1') return res.status(403).json({ error: 'Missing request header' });
   next();
 });
-app.get('/api/health', wrap(async () => { await one('SELECT 1'); return { ok: true }; }));
+app.get('/api/health', wrap(async () => { await one('SELECT 1'); return { ok: true, valkey: valkeyReady() }; }));
+app.use('/api', limit('api', Number(process.env.RATE_API_PER_MIN || 600), 60, clientIp));
+// the plans on sale (the public pricing page)
+app.get('/api/plans', wrap(async () => ({ plans: (await billing.plans()).map(billing.publicPlan), trialDays: billing.TRIAL_DAYS })));
+
+const PLATFORM_SUBS = new Set((process.env.TENDR_PLATFORM_SUBS || '').split(/[\s,]+/).filter(Boolean));
+const OPEN_WHEN_READ_ONLY = /^\/(me|billing)(\/|$)/;
 app.use('/api', async (req, res, next) => {
   try {
     const sid = cookies(req).tendr_session;
-    const u = sid && await one('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=$1 AND s.expires_at > now() AND u.active', [sid]);
-    if (!u) return res.status(401).json({ error: 'Please sign in' });
-    req.user = u;
-    next();
+    const s = sid && await withPlatform(() => one(`SELECT s.id sid, s.sub, s.email, s.name, u.id user_id, u.tenant_id, u.active, t.status tenant_status
+      FROM sessions s LEFT JOIN users u ON u.id=s.user_id LEFT JOIN tenants t ON t.id=u.tenant_id WHERE s.id=$1 AND s.expires_at > now()`, [sid]));
+    if (!s || (s.user_id && (!s.active || s.tenant_status === 'CLOSED'))) return res.status(401).json({ error: 'Please sign in' });
+    req.sess = s;
+    req.platform = PLATFORM_SUBS.has(s.sub);
+    if (!s.user_id) { // signed in, no business yet: only sign-up (and, for the super admin, the console)
+      if (req.path === '/me' || req.path === '/signup' || (req.platform && req.path.startsWith('/console'))) return next();
+      return res.status(403).json({ error: 'Create your business first', code: 'signup' });
+    }
+    if (req.path.startsWith('/console')) return next(); // platform scope, checked there
+    if (req.path === '/signup') return res.status(409).json({ error: 'This sign-in already has a business' });
+    // every query of this request sees this business only
+    await withTenant(s.tenant_id, () => new Promise((resolve) => {
+      res.on('finish', resolve); res.on('close', resolve);
+      one('SELECT * FROM users WHERE id=$1', [s.user_id]).then((u) => {
+        req.user = u; req.tenantStatus = s.tenant_status;
+        if (['READ_ONLY'].includes(s.tenant_status) && !['GET', 'HEAD'].includes(req.method) && !OPEN_WHEN_READ_ONLY.test(req.path)) {
+          return res.status(402).json({ error: 'Your Tendr subscription has ended, so it is read-only. Choose a plan under Settings › Subscription to keep working.', code: 'read_only' });
+        }
+        next();
+      }).catch((e) => { next(e); });
+    }));
   } catch (e) { next(e); }
 });
 const role = (min) => (req, res, next) => (ROLE_RANK[req.user.role] >= ROLE_RANK[min] ? next() : res.status(403).json({ error: 'Your role cannot do this' }));
 
-app.get('/api/me', wrap(async (req) => ({ user: userView(req.user), accountUrl: kc.accountUrl() })));
+app.get('/api/me', wrap(async (req) => {
+  if (!req.user) return { pending: { email: req.sess.email, name: req.sess.name }, platform: req.platform };
+  return { user: userView(req.user), platform: req.platform, subscription: await billing.summary(), accountUrl: kc.accountUrl() };
+}));
+
+// ---------- sign-up: a new sign-in creates its business (on a trial) and becomes its admin ----------
+app.post('/api/signup', limit('signup', 5, 3600, clientIp), wrap(async (req) => {
+  const b = req.body || {};
+  const name = str(b.business, 120); const owner = str(b.name, 80) || str(req.sess.name, 80) || req.sess.email;
+  const phone = str(b.phone, 20).replace(/[\s-]/g, '');
+  need(name.length >= 2, 400, 'Your business name is required');
+  need(!phone || /^(\+91)?[6-9][0-9]{9}$/.test(phone), 400, 'A 10-digit mobile number, please');
+  const planCode = pick(str(b.plan, 30), (await billing.plans()).map((p) => p.code), 'GROWTH');
+  const onboarding = { teamSize: str(b.teamSize, 20), industry: str(b.industry, 60), city: str(b.city, 60) };
+  const { tenantId, userId } = await withPlatform(() => tx(async (c) => {
+    const t = await c.one('INSERT INTO tenants (name, phone, onboarding, created_by_sub) VALUES ($1,$2,$3,$4) RETURNING id', [name, phone, onboarding, req.sess.sub]);
+    const u = await c.one(`INSERT INTO users (tenant_id, sub, name, email, role, title, seed) VALUES ($1,$2,$3,$4,'admin','Owner',$5) RETURNING id`,
+      [t.id, req.sess.sub, owner, req.sess.email, Math.floor(Math.random() * 18)]);
+    await billing.startTrial(c, t.id, planCode);
+    await c.q('UPDATE sessions SET user_id=$1 WHERE id=$2', [u.id, req.sess.sid]);
+    return { tenantId: t.id, userId: u.id };
+  })).catch((e) => { if (e.code === '23505') throw new HttpError(409, 'This sign-in already has a business'); throw e; });
+  await withTenant(tenantId, async () => {
+    await log(userId, 'system', null, 'business_created', name);
+    if (b.sample) await seedSample(userId);
+  });
+  return { ok: true };
+}));
 app.put('/api/me', wrap(async (req) => {
   const name = str(req.body?.name, 80); need(name, 400, 'Name is required');
   const u = await one('UPDATE users SET name=$1, title=$2, seed=$3 WHERE id=$4 RETURNING *', [name, str(req.body?.title, 80), Number(req.body?.seed) || 0, req.user.id]);
@@ -233,10 +282,13 @@ app.put('/api/cases/:id/steps/:idx', role('agent'), wrap(async (req) => {
   return { case: await getCase(c.id) };
 }));
 const COMMENT_SQL = 'SELECT cm.*, u.name user_name, u.seed user_seed FROM comments cm LEFT JOIN users u ON u.id=cm.user_id';
-app.get('/api/cases/:id/comments', wrap(async (req) => ({
+app.get('/api/cases/:id/comments', wrap(async (req) => {
+  need(await one('SELECT 1 FROM cases WHERE id=$1', [req.params.id]), 404, 'Case not found');
+  return {
   comments: await q(`${COMMENT_SQL} WHERE case_id=$1 ORDER BY cm.created_at`, [req.params.id]),
   activity: await q("SELECT a.*, u.name user_name FROM activity a LEFT JOIN users u ON u.id=a.user_id WHERE entity='case' AND entity_id=$1 ORDER BY a.id DESC LIMIT 40", [req.params.id]),
-})));
+  };
+}));
 app.post('/api/cases/:id/comments', role('agent'), wrap(async (req) => {
   const body = str(req.body?.body, 4000); need(body, 400, 'Write something first');
   const c = await one('SELECT id FROM cases WHERE id=$1', [req.params.id]); need(c, 404, 'Case not found');
@@ -261,6 +313,7 @@ function crud(route, table, fields, minWrite, minDelete) {
   app.post(`/api/${route}`, role(minWrite), wrap(async (req) => {
     const f = clean(req.body || {}); need(f[cols[0]], 400, `${cols[0][0].toUpperCase() + cols[0].slice(1)} is required`);
     if (table === 'articles') f.owner_id = req.user.id;
+    if (table === 'companies') await billing.allowMore('clients', 1);
     const keys = Object.keys(f);
     const item = await one(`INSERT INTO ${table} (${keys.join(',')}) VALUES (${keys.map((_, i) => '$' + (i + 1)).join(',')}) RETURNING *`, keys.map((k) => f[k]));
     await log(req.user.id, label, item.id, 'created', f[cols[0]]);
@@ -292,7 +345,8 @@ app.post('/api/users', role('admin'), wrap(async (req) => {
   need(name && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email), 400, 'Name and a valid email are required');
   need(pw.length >= 8, 400, 'Temporary password must be at least 8 characters');
   need(kc.keycloakConfigured(), 503, 'Keycloak is not set up for Tendr yet');
-  need(!(await one('SELECT 1 FROM users WHERE lower(email)=$1', [email])), 409, 'Someone with that email is already in Tendr');
+  need(!(await one('SELECT 1 FROM users WHERE lower(email)=$1', [email])), 409, 'Someone with that email is already in your Tendr');
+  await billing.allowMore('users', 1);
   const sub = await kc.createSignIn({ name, email, password: pw });
   const u = await one('INSERT INTO users (sub,name,email,role,title,seed) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *',
     [sub, name, email, pick(b.role, ['admin', 'manager', 'agent', 'viewer'], 'agent'), str(b.title, 80), Math.floor(Math.random() * 18)]);
@@ -304,6 +358,7 @@ app.put('/api/users/:id', role('admin'), wrap(async (req) => {
   const b = req.body || {};
   const r = pick(b.role, ['admin', 'manager', 'agent', 'viewer'], u.role);
   const active = b.active === undefined ? u.active : !!b.active;
+  if (active && !u.active && !u.sample) await billing.allowMore('users', 1);
   if (u.id === req.user.id) need(r === 'admin' && active, 400, 'You cannot remove your own admin access');
   const name = str(b.name ?? u.name, 80) || u.name;
   const nu = await one('UPDATE users SET name=$1, title=$2, role=$3, active=$4 WHERE id=$5 RETURNING *', [name, str(b.title ?? u.title, 80), r, active, u.id]);
@@ -314,7 +369,8 @@ app.put('/api/users/:id', role('admin'), wrap(async (req) => {
   } else if (!u.sub && b.invite && kc.keycloakConfigured()) {
     // a person added before (e.g. sample crew) gets a sign-in now
     need(String(b.password || '').length >= 8, 400, 'Temporary password must be at least 8 characters');
-    const sub = (await kc.findSignIn(u.email)) || (await kc.createSignIn({ name, email: u.email, password: String(b.password) }));
+    // a new sign-in only: linking one that already exists would let whoever registered that email into this business
+    const sub = await kc.createSignIn({ name, email: u.email, password: String(b.password) });
     await q('UPDATE users SET sub=$1 WHERE id=$2', [sub, u.id]);
   }
   await log(req.user.id, 'user', u.id, 'edited', u.email);
@@ -346,6 +402,74 @@ app.get('/api/activity', wrap(async (req) => ({
   activity: await q('SELECT a.*, u.name user_name, u.seed user_seed FROM activity a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.id DESC LIMIT $1', [Math.min(200, Number(req.query.limit) || 30)]),
 })));
 
+
+// ---------- subscription (the business's admin) ----------
+app.get('/api/billing', role('admin'), wrap(async () => ({
+  summary: await billing.summary(), plans: (await billing.plans()).map(billing.publicPlan), payments: await billing.payments(),
+  invoices: await billing.invoices(), upi: billing.upiConfigured() ? { id: billing.UPI.id, name: billing.UPI.name } : null,
+})));
+app.post('/api/billing/upi', role('admin'), wrap(async (req) => ({ payment: await billing.startPayment(str(req.body?.plan, 30), str(req.body?.period, 12), req.user.id) })));
+app.post('/api/billing/upi/:id/paid', role('admin'), wrap(async (req) => {
+  const p = await billing.submitUtr(Number(req.params.id), req.body?.utr);
+  await log(req.user.id, 'system', null, 'payment_sent', `${p.reference} UTR ${p.utr}`);
+  return { payment: p };
+}));
+app.post('/api/billing/upi/:id/cancel', role('admin'), wrap(async (req) => ({ payment: await billing.cancelPayment(Number(req.params.id)) })));
+app.get('/api/billing/invoices/:id', role('admin'), wrap(async (req) => {
+  const inv = await one('SELECT * FROM invoices WHERE id=$1', [req.params.id]); need(inv, 404, 'Invoice not found');
+  const t = await one('SELECT name, phone FROM tenants');
+  return { invoice: { ...inv, plan_name: (await billing.plan(inv.plan_code))?.name || inv.plan_code }, seller: billing.SELLER, buyer: t };
+}));
+
+// ---------- super admin console (the platform owner's sign-ins: TENDR_PLATFORM_SUBS) ----------
+const platformOnly = (req, res, next) => (req.platform ? next() : res.status(404).json({ error: 'Not found' }));
+app.get('/api/console', platformOnly, wrap(() => withPlatform(async () => ({
+  businesses: await q(`SELECT t.id, t.name, t.status, t.phone, t.created_at, t.onboarding, s.plan_code, s.period, s.trial_ends_on, s.paid_until, s.grace_until,
+      (SELECT email FROM users WHERE tenant_id=t.id AND role='admin' AND sub IS NOT NULL ORDER BY id LIMIT 1) owner_email,
+      (SELECT count(*) FROM users WHERE tenant_id=t.id AND active AND NOT sample)::int users,
+      (SELECT count(*) FROM companies WHERE tenant_id=t.id AND NOT sample)::int clients,
+      (SELECT count(*) FROM cases WHERE tenant_id=t.id AND NOT sample)::int cases,
+      (SELECT max(created_at) FROM activity WHERE tenant_id=t.id) last_active
+    FROM tenants t LEFT JOIN subscriptions s ON s.tenant_id=t.id ORDER BY t.created_at DESC`),
+  payments: await q(`SELECT p.*, t.name business FROM payments p JOIN tenants t ON t.id=p.tenant_id
+    WHERE p.status IN ('SUBMITTED') OR p.decided_at > now() - interval '30 days' ORDER BY (p.status='SUBMITTED') DESC, p.id DESC LIMIT 100`),
+  plans: (await billing.plans(true)).map(billing.publicPlan),
+  totals: await one(`SELECT count(*)::int businesses, count(*) FILTER (WHERE status='TRIAL')::int trial, count(*) FILTER (WHERE status='ACTIVE')::int active,
+    count(*) FILTER (WHERE status IN ('PAST_DUE','READ_ONLY'))::int lapsing,
+    (SELECT coalesce(sum(total),0) FROM invoices WHERE invoice_date >= date_trunc('month', now()))::bigint month_revenue FROM tenants`),
+  upi: billing.upiConfigured() ? { id: billing.UPI.id, name: billing.UPI.name } : null,
+}))));
+app.post('/api/console/payments/:id/confirm', platformOnly, wrap(async (req) => billing.confirmPayment(Number(req.params.id))));
+app.post('/api/console/payments/:id/reject', platformOnly, wrap(async (req) => ({ payment: await billing.rejectPayment(Number(req.params.id), req.body?.reason) })));
+app.put('/api/console/businesses/:id', platformOnly, wrap(async (req) => withPlatform(async () => {
+  const b = req.body || {}; const id = Number(req.params.id);
+  const t = await one('SELECT * FROM tenants WHERE id=$1', [id]); need(t, 404, 'Business not found');
+  const status = pick(b.status, ['TRIAL', 'ACTIVE', 'PAST_DUE', 'READ_ONLY', 'CLOSED'], t.status);
+  const date = (v) => (v === undefined ? undefined : v === '' || v === null ? null : /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : undefined);
+  await tx(async (c) => {
+    await c.q('UPDATE tenants SET status=$1 WHERE id=$2', [status, id]);
+    const sub = await c.one('SELECT * FROM subscriptions WHERE tenant_id=$1', [id]);
+    const plan = b.plan_code && (await billing.plan(b.plan_code)) ? b.plan_code : sub?.plan_code || 'GROWTH';
+    const trial = date(b.trial_ends_on) !== undefined ? date(b.trial_ends_on) : sub?.trial_ends_on ?? null;
+    const paid = date(b.paid_until) !== undefined ? date(b.paid_until) : sub?.paid_until ?? null;
+    await c.q(`INSERT INTO subscriptions (tenant_id, plan_code, trial_ends_on, paid_until) VALUES ($1,$2,$3,$4)
+      ON CONFLICT (tenant_id) DO UPDATE SET plan_code=EXCLUDED.plan_code, trial_ends_on=EXCLUDED.trial_ends_on, paid_until=EXCLUDED.paid_until,
+      grace_until = CASE WHEN EXCLUDED.paid_until IS DISTINCT FROM subscriptions.paid_until THEN NULL ELSE subscriptions.grace_until END, updated_at=now()`, [id, plan, trial, paid]);
+  });
+  return { ok: true };
+})));
+app.put('/api/console/plans/:code', platformOnly, wrap(async (req) => {
+  const b = req.body || {}; const p = await billing.plan(req.params.code); need(p, 404, 'Plan not found');
+  const paise = (v, cur) => (v === undefined ? cur : v === null || v === '' ? null : Math.round(Number(v) * 100) > 0 ? Math.round(Number(v) * 100) : cur);
+  const lim = (v) => (v === '' || v == null ? undefined : Math.max(1, Math.round(Number(v))) || undefined);
+  const limits = b.limits ? JSON.parse(JSON.stringify({ users: lim(b.limits.users), clients: lim(b.limits.clients) })) : p.limits;
+  const features = Array.isArray(b.features) ? b.features.filter((f) => ['EXPORT'].includes(f)) : p.features;
+  const item = await one(`UPDATE plans SET name=$1, blurb=$2, monthly=$3, quarterly=$4, yearly=$5, limits=$6, features=$7, active=$8 WHERE code=$9 RETURNING *`,
+    [str(b.name ?? p.name, 40) || p.name, str(b.blurb ?? p.blurb, 120), paise(b.monthly, p.monthly), paise(b.quarterly, p.quarterly), paise(b.yearly, p.yearly),
+      limits, features, b.active === undefined ? p.active : !!b.active, p.code]);
+  return { plan: billing.publicPlan(item) };
+}));
+
 // ---------- CSV export ----------
 const csv = (rows, cols) => '﻿' + [cols.map((c) => c[0]).join(','), ...rows.map((r) => cols.map(([, k]) => {
   let v = typeof k === 'function' ? k(r) : r[k]; v = v == null ? '' : v instanceof Date ? v.toISOString() : String(v);
@@ -353,6 +477,7 @@ const csv = (rows, cols) => '﻿' + [cols.map((c) => c[0]).join(','), ...rows.ma
   return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
 }).join(','))].join('\r\n');
 app.get('/api/export/:what', wrap(async (req, res) => {
+  if (!(await billing.hasFeature('EXPORT'))) throw new billing.PaymentRequired('Exports come with the Growth and Pro plans. Change plan under Settings › Subscription.');
   const send = (name, body) => { res.setHeader('Content-Type', 'text/csv; charset=utf-8'); res.setHeader('Content-Disposition', `attachment; filename="${name}-${new Date().toISOString().slice(0, 10)}.csv"`); res.send(body); };
   const users = Object.fromEntries((await q('SELECT id, name FROM users')).map((u) => [u.id, u.name]));
   const teams = Object.fromEntries((await q('SELECT id, name FROM teams')).map((t) => [t.id, t.name]));
@@ -383,10 +508,29 @@ app.use(express.static(DIST, { index: false, maxAge: '1y', setHeaders: (res, p) 
 app.get('*', (req, res) => { res.setHeader('Cache-Control', 'no-cache'); res.sendFile(path.join(DIST, 'index.html')); });
 
 // ---------- start ----------
-await migrate();
-if (process.env.TENDR_SAMPLE_DATA !== 'false') await seedSample();
-if (!kc.keycloakConfigured()) console.warn('[tendr] KEYCLOAK_CLIENT_SECRET is not set: sign-in will not work');
-const server = app.listen(PORT, HOST, () => console.log(`[tendr] listening on http://${HOST}:${PORT} (public ${APP_URL})`));
-const stop = () => server.close(() => pool.end().then(() => process.exit(0)));
-process.on('SIGTERM', stop);
-process.on('SIGINT', stop);
+// One primary process applies migrations and runs the renewals clock; WEB_CONCURRENCY worker processes
+// (default: CPUs, at most 4) share the port. Sessions live in PostgreSQL and limits in Valkey, so any
+// worker can answer any request. A worker that dies is replaced.
+const WORKERS = Math.max(1, Number(process.env.WEB_CONCURRENCY || Math.min(4, os.availableParallelism?.() || os.cpus().length)));
+const listen = () => {
+  const server = app.listen(PORT, HOST, () => cluster.isPrimary && console.log(`[tendr] listening on http://${HOST}:${PORT} (public ${APP_URL})`));
+  const stop = () => server.close(() => pool.end().then(() => process.exit(0)));
+  process.on('SIGTERM', stop); process.on('SIGINT', stop);
+};
+if (cluster.isPrimary) {
+  await migrate();
+  if (!kc.keycloakConfigured()) console.warn('[tendr] KEYCLOAK_CLIENT_SECRET is not set: sign-in will not work');
+  if (!billing.upiConfigured()) console.warn('[tendr] TENDR_UPI_ID is not set: businesses cannot pay yet');
+  const tick = () => billing.renewals().catch((e) => console.error('[tendr] renewals failed', e.message));
+  tick(); setInterval(tick, 30 * 60e3).unref();
+  if (WORKERS === 1) listen();
+  else {
+    let stopping = false;
+    for (let i = 0; i < WORKERS; i++) cluster.fork();
+    cluster.on('exit', (w, code) => { if (!stopping) { console.warn(`[tendr] worker ${w.process.pid} stopped (${code}); starting another`); cluster.fork(); } });
+    console.log(`[tendr] ${WORKERS} workers on http://${HOST}:${PORT} (public ${APP_URL})`);
+    const stop = () => { stopping = true; for (const w of Object.values(cluster.workers)) w.process.kill('SIGTERM'); setTimeout(() => process.exit(0), 8000).unref();
+      cluster.on('exit', () => { if (!Object.keys(cluster.workers).length) pool.end().then(() => process.exit(0)); }); };
+    process.on('SIGTERM', stop); process.on('SIGINT', stop);
+  }
+} else listen();

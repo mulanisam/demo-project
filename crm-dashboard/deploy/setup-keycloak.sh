@@ -4,11 +4,13 @@
 #
 #   ~/Tendr/app/crm-dashboard/deploy/setup-keycloak.sh [owner-email "Owner Name"]
 #
-#   realm tendr       Tendr's sign-ins only (registration off: the admin adds people from Settings > People)
+#   realm tendr       Tendr's sign-ins. Self sign-up ON (like PoultryBook PROD): anyone can make a sign-in, then
+#                     creates their business in the app (14-day trial). A business's admin adds staff from Settings > People.
 #   client tendr-web  confidential, code flow + PKCE, redirect https://tendr.sohelchicken.in/*; its service
 #                     account manages the realm's users (Settings > People: add, password, switch off).
 #                     Secret written to ~/Tendr/tendr.env as KEYCLOAK_CLIENT_SECRET (never printed, never in git).
-#   owner sign-in     with a temporary password in ~/Tendr/first-login.txt (Keycloak asks for a new one).
+#   owner sign-in     with a temporary password in ~/Tendr/first-login.txt (Keycloak asks for a new one). This sign-in
+#                     is Tendr's SUPER ADMIN (TENDR_PLATFORM_SUBS in tendr.env): the console at /#/console.
 #
 # Testing elsewhere: KCADM=/path/to/kcadm.sh KC_SERVER=http://localhost:8181 KC_ADMIN_PASSWORD=... TENDR_HOME=... APP_URL=...
 set -euo pipefail
@@ -29,10 +31,10 @@ else
     | (cd "$PBINFRA" && docker compose exec -T keycloak-prod sh -c 'read -r p; /opt/keycloak/bin/kcadm.sh config credentials --server http://localhost:8080 --realm master --user admin --password "$p"') >/dev/null
 fi
 
-set_var() { # file NAME value
+set_var() { # file NAME value (single-quoted, so spaces and brackets are safe when the file is sourced)
   touch "$1"; chmod 600 "$1"
   grep -v "^$2=" "$1" > "$1.tmp" || true
-  printf '%s=%s\n' "$2" "$3" >> "$1.tmp"; mv "$1.tmp" "$1"; chmod 600 "$1"
+  printf "%s='%s'\n" "$2" "${3//\'/}" >> "$1.tmp"; mv "$1.tmp" "$1"; chmod 600 "$1"
 }
 
 if kc get "realms/$REALM" >/dev/null 2>&1; then echo "realm $REALM: exists"; else
@@ -44,8 +46,20 @@ fi
 theme=keycloak.v2
 # a "tendr" sign-in theme is used if one is ever mounted into keycloak-prod; otherwise Keycloak's own
 if [ -z "${KCADM:-}" ] && (cd "$PBINFRA" && docker compose exec -T keycloak-prod test -d /opt/keycloak/themes/tendr) 2>/dev/null; then theme=tendr; fi
-kc update "realms/$REALM" -s loginTheme=$theme -s rememberMe=true -s 'passwordPolicy=length(8)' -s resetPasswordAllowed=false >/dev/null
-echo "realm $REALM: sign-in theme $theme, remember me, 8-character passwords"
+kc update "realms/$REALM" -s loginTheme=$theme -s rememberMe=true -s 'passwordPolicy=length(8)' -s resetPasswordAllowed=false \
+  -s registrationAllowed=true -s registrationEmailAsUsername=true -s duplicateEmailsAllowed=false -s editUsernameAllowed=false >/dev/null
+echo "realm $REALM: sign-in theme $theme, self sign-up on, remember me, 8-character passwords"
+# Email checks and "forgot password" need an outgoing mail server: on when ~/Tendr/smtp.env exists
+# (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM) - or reuse PoultryBook's.
+smtp="$TENDR/smtp.env"; [ -f "$smtp" ] || smtp="$HOME/PoultryBook/secrets/smtp.env"
+if [ -f "$smtp" ]; then
+  ( set -a; . "$smtp"; set +a
+    kc update "realms/$REALM" -s verifyEmail=true -s resetPasswordAllowed=true \
+      -s "smtpServer.host=$SMTP_HOST" -s "smtpServer.port=${SMTP_PORT:-587}" -s "smtpServer.from=$SMTP_FROM" \
+      -s 'smtpServer.fromDisplayName=Tendr' -s 'smtpServer.starttls=true' -s 'smtpServer.auth=true' \
+      -s "smtpServer.user=$SMTP_USER" -s "smtpServer.password=$SMTP_PASSWORD" >/dev/null )
+  echo "realm $REALM: email checks and forgot-password on"
+fi
 
 if [ -n "$(kc get clients -r $REALM -q clientId=$CLIENT --fields id --format csv --noquotes)" ]; then echo "client $CLIENT: exists"; else
   kc create clients -r $REALM -s clientId=$CLIENT -s enabled=true -s publicClient=false -s serviceAccountsEnabled=true \
@@ -67,7 +81,7 @@ if ! grep -q '^KEYCLOAK_CLIENT_SECRET=' "$ENVFILE" 2>/dev/null; then
   echo "$(basename "$ENVFILE"): KEYCLOAK_CLIENT_SECRET written"
 fi
 
-# the owner's sign-in (first person to sign in becomes Tendr's admin)
+# the owner's sign-in: Tendr's super admin (and, after signing up a business, that business's admin)
 if [ -n "${1:-}" ]; then
   email=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]'); name="${2:-Owner}"
   if [ -n "$(kc get users -r $REALM -q email="$email" -q exact=true --fields id --format csv --noquotes)" ]; then echo "sign-in $email: exists"; else
@@ -79,4 +93,7 @@ if [ -n "${1:-}" ]; then
     printf 'Tendr - first sign-in at %s\nemail: %s\ntemporary password: %s\nKeycloak asks for a new password at the first sign-in. Delete this file afterwards.\n' "$APP_URL" "$email" "$pw" > "$TENDR/first-login.txt"
     echo "sign-in $email: created (temporary password in $TENDR/first-login.txt)"
   fi
+  # the owner's sign-in is Tendr's super admin (by Keycloak id, never by email: anyone can sign up with any email)
+  owner_id=$(kc get users -r $REALM -q email="$email" -q exact=true --fields id --format csv --noquotes | tr -d '\r' | head -1)
+  if [ -n "$owner_id" ]; then set_var "$ENVFILE" TENDR_PLATFORM_SUBS "$owner_id"; echo "super admin: $email"; fi
 fi

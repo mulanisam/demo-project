@@ -1,12 +1,13 @@
 # Tendr on the Mac mini — tendr.sohelchicken.in
 
-Tendr runs the way PoultryBook PROD runs on this Mac: its own folder, a keeper, its own Cloudflare tunnel and nightly sealed backups. It reuses PoultryBook's Docker **postgres** and PROD **Keycloak** instead of adding new containers.
+Tendr is a multi-business SaaS: any business signs up on the website, gets a 14-day free trial, then pays for a plan by UPI. It runs the way PoultryBook PROD runs on this Mac: its own folder, a keeper, its own Cloudflare tunnel and nightly sealed backups. It reuses PoultryBook's Docker **postgres** and PROD **Keycloak** instead of adding new containers.
 
 | Piece | Where |
 |---|---|
 | Screens + API | node `server/index.js` on `127.0.0.1:5190`, code in `~/Tendr/app/crm-dashboard` |
 | Settings | `~/Tendr/tendr.env` (mode 600, never in git) |
-| Database | `tendr` (role `tendr`) in PoultryBook's postgres `127.0.0.1:5432` |
+| Database | `tendr` in PoultryBook's postgres `127.0.0.1:5432`. Role `tendr` owns the tables and runs migrations; the app connects as `tendr_app`, which cannot change tables or skip row-level security, so each business only ever sees its own rows |
+| Traffic | `WEB_CONCURRENCY` Node workers (default 2) share port 5190; shared rate limits in PoultryBook's **Valkey** (`127.0.0.1:6379`, database 3); `PG_POOL_SIZE` connections per worker |
 | Sign-in | realm `tendr` on `keycloak-prod` :8181. Its public pages are **https://poultrybook-login.sohelchicken.in/realms/tendr** (PROD Keycloak's fixed hostname, which already goes through the `poultrybook-prod` tunnel) |
 | Internet | Cloudflare tunnel **tendr**: `tendr.sohelchicken.in → localhost:5190`, LaunchDaemon `in.tendr.tunnel` |
 | Keeper | LaunchAgent `in.tendr.app`: `tendr.sh start` at login and every 5 minutes |
@@ -44,8 +45,13 @@ Then open https://tendr.sohelchicken.in. Sign in with the details in `~/Tendr/fi
 ~/Tendr/bin/tendr.sh backup     # a backup now
 ~/Tendr/bin/tendr.sh update     # pull, build, restart; goes back to the last version if the new one does not start
 ```
-- **Before real use:** Settings → Data → *Remove sample data*. Your own records stay. To start empty on a new install, set `TENDR_SAMPLE_DATA=false` in `tendr.env` first.
-- **People:** Settings → People → *Person* gives someone a sign-in with a temporary password and a role.
+- **Businesses sign up** at https://tendr.sohelchicken.in with *Start free trial*: they create a sign-in, name their business, pick a plan to try and choose whether to start with sample data.
+- **Getting paid:** a business admin opens Settings → Subscription, picks a plan and period, pays the UPI QR and types the 12-digit UTR. You check it in your bank app, then confirm it in the **super admin console** (`/#/console`, avatar menu → *Super admin console*). Confirming extends their plan and makes a GST invoice `TENDR/2026-27/00001`. Reject with a reason if the money did not arrive.
+- **Plans and prices** (Starter ₹499, Growth ₹1,299, Pro ₹2,999 a month, before GST, to start with) are edited in the console → Plans. Limits on team members and clients, and CSV export, are per plan.
+- **Lifecycle:** TRIAL (14 days) → ACTIVE while paid → PAST_DUE (7 more days, still works, banner shown) → READ_ONLY (can see and export, not change). You can change any business's status, plan or dates in the console.
+- **UPI and invoice details** live in `tendr.env`: `TENDR_UPI_ID`, `TENDR_UPI_NAME`, `TENDR_SELLER_NAME`, `TENDR_SELLER_ADDRESS`, `TENDR_SELLER_GSTIN`, `TENDR_SELLER_EMAIL`. Restart after changing them.
+- **Super admin** = the Keycloak sign-ins listed in `TENDR_PLATFORM_SUBS` (set by `setup-keycloak.sh` for the owner email you gave the installer).
+- **People:** in each business, Settings → People → *Person* gives someone a sign-in with a temporary password and a role.
 - **Restore** (to the same database):
   ```bash
   python3 ~/PoultryBook/infra/ops/pb-recovery.py open --input ~/Tendr/backups/tendr-YYYYMMDD-HHMM.sql.gz.pbb --output /tmp/t.sql.gz < ~/PoultryBook/secrets/backup-password

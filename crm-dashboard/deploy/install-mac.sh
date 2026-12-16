@@ -53,26 +53,41 @@ cp "$APP/deploy/tendr.sh" "$APP/deploy/tendr-backup.sh" "$T/bin/"; chmod 700 "$T
 set_var() { # NAME value - set in tendr.env, keeping everything else
   touch "$ENVFILE"; chmod 600 "$ENVFILE"
   grep -v "^$1=" "$ENVFILE" > "$ENVFILE.tmp" || true
-  printf '%s=%s\n' "$1" "$2" >> "$ENVFILE.tmp"; mv "$ENVFILE.tmp" "$ENVFILE"; chmod 600 "$ENVFILE"
+  printf "%s='%s'\n" "$1" "${2//\'/}" >> "$ENVFILE.tmp"; mv "$ENVFILE.tmp" "$ENVFILE"; chmod 600 "$ENVFILE"
 }
 has_var() { grep -q "^$1=" "$ENVFILE" 2>/dev/null; }
 psql_owner() { (cd "$PBINFRA" && docker compose exec -T postgres psql -U poultrybook_owner -d postgres -v ON_ERROR_STOP=1 -qtA "$@"); }
 
 say "2. Database tendr (in PoultryBook's postgres)"
-if ! has_var DATABASE_URL; then
-  pw=$(openssl rand -hex 24)
-  if [ "$(echo "SELECT 1 FROM pg_roles WHERE rolname='tendr'" | psql_owner)" = 1 ]; then
-    echo "ALTER ROLE tendr WITH LOGIN PASSWORD '$pw';" | psql_owner; echo "role tendr: existed, new password set"
+# Two roles, like PoultryBook: tendr owns the tables and runs migrations; tendr_app is what the web app
+# uses day to day. tendr_app cannot change tables or skip row-level security, so one business can
+# never read another business's data even if the app has a bug.
+role_pw() { # role password
+  if [ "$(echo "SELECT 1 FROM pg_roles WHERE rolname='$1'" | psql_owner)" = 1 ]; then
+    echo "ALTER ROLE $1 WITH LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '$2';" | psql_owner; echo "role $1: existed, new password set"
   else
-    echo "CREATE ROLE tendr WITH LOGIN PASSWORD '$pw';" | psql_owner; echo "role tendr: created"
+    echo "CREATE ROLE $1 WITH LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '$2';" | psql_owner; echo "role $1: created"
   fi
-  set_var DATABASE_URL "postgres://tendr:$pw@127.0.0.1:5432/tendr"
+}
+if ! has_var MIGRATE_DATABASE_URL; then
+  pw=$(openssl rand -hex 24); role_pw tendr "$pw"
+  set_var MIGRATE_DATABASE_URL "postgres://tendr:$pw@127.0.0.1:5432/tendr"
+fi
+if ! grep -q "^DATABASE_URL=.*tendr_app" "$ENVFILE" 2>/dev/null; then
+  pw=$(openssl rand -hex 24); role_pw tendr_app "$pw"
+  set_var DATABASE_URL "postgres://tendr_app:$pw@127.0.0.1:5432/tendr"
 fi
 if [ "$(echo "SELECT 1 FROM pg_database WHERE datname='tendr'" | psql_owner)" = 1 ]; then echo "database tendr: exists"; else
   echo "CREATE DATABASE tendr OWNER tendr;" | psql_owner
-  echo "REVOKE ALL ON DATABASE tendr FROM PUBLIC;" | psql_owner
   echo "database tendr: created"
 fi
+echo "REVOKE ALL ON DATABASE tendr FROM PUBLIC; GRANT CONNECT ON DATABASE tendr TO tendr_app;" | psql_owner
+(cd "$PBINFRA" && docker compose exec -T postgres psql -U poultrybook_owner -d tendr -v ON_ERROR_STOP=1 -qtA) <<'SQL'
+ALTER SCHEMA public OWNER TO tendr;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO tendr_app;
+SQL
+echo "tendr_app: connect + usage (table rights are granted by the app after each migration)"
 
 say "3. Settings ($ENVFILE)"
 set_var APP_URL "https://$HOST_NAME"
@@ -80,7 +95,19 @@ set_var KEYCLOAK_ISSUER "https://$LOGIN_HOST/realms/tendr"
 set_var KEYCLOAK_INTERNAL_URL "http://127.0.0.1:8181"
 set_var KEYCLOAK_CLIENT_ID tendr-web
 has_var TZ_REPORTS || set_var TZ_REPORTS Asia/Kolkata
-has_var TENDR_SAMPLE_DATA || set_var TENDR_SAMPLE_DATA true
+# drop the old single-business switch (each business now picks sample data when it signs up)
+grep -v "^TENDR_SAMPLE_DATA=" "$ENVFILE" > "$ENVFILE.tmp" && mv "$ENVFILE.tmp" "$ENVFILE"; chmod 600 "$ENVFILE"
+# PoultryBook's Valkey (127.0.0.1:6379); Tendr uses its own database number 3 for shared rate limits
+has_var VALKEY_URL || set_var VALKEY_URL "redis://127.0.0.1:6379/3"
+has_var WEB_CONCURRENCY || set_var WEB_CONCURRENCY 2
+has_var PG_POOL_SIZE || set_var PG_POOL_SIZE 10
+# How businesses pay you (UPI) and what goes on their GST invoices. Edit these in tendr.env, then: tendr.sh restart
+has_var TENDR_UPI_ID || set_var TENDR_UPI_ID ""
+has_var TENDR_UPI_NAME || set_var TENDR_UPI_NAME "Tendr"
+has_var TENDR_SELLER_NAME || set_var TENDR_SELLER_NAME "Your business name"
+has_var TENDR_SELLER_ADDRESS || set_var TENDR_SELLER_ADDRESS "Your address"
+has_var TENDR_SELLER_GSTIN || set_var TENDR_SELLER_GSTIN ""
+has_var TENDR_SELLER_EMAIL || set_var TENDR_SELLER_EMAIL ""
 echo "APP_URL https://$HOST_NAME, sign-in https://$LOGIN_HOST/realms/tendr"
 
 say "4. Keycloak realm tendr (keycloak-prod)"
@@ -125,9 +152,12 @@ cat <<EOF
        sudo cp $T/cloudflared/in.tendr.tunnel.plist /Library/LaunchDaemons/
        sudo launchctl bootstrap system /Library/LaunchDaemons/in.tendr.tunnel.plist
 
-  Then open https://$HOST_NAME and sign in.
-$( [ -f "$T/first-login.txt" ] && echo "  Your first sign-in: cat $T/first-login.txt  (Keycloak asks for a new password; delete the file after)")
-  The first person to sign in becomes Tendr's admin.
+  Then open https://$HOST_NAME - businesses sign up there with "Start free trial".
+$( [ -f "$T/first-login.txt" ] && echo "  Your super admin sign-in: cat $T/first-login.txt  (Keycloak asks for a new password; delete the file after)")
+  Super admin console: https://$HOST_NAME/#/console  (confirm UPI payments, change plans and prices)
+
+  Before taking payments, put your UPI ID and invoice details in $ENVFILE
+  (TENDR_UPI_ID, TENDR_SELLER_NAME, TENDR_SELLER_ADDRESS, TENDR_SELLER_GSTIN), then: ~/Tendr/bin/tendr.sh restart
 
   Every day:   ~/Tendr/bin/tendr.sh status | restart | logs | backup
   New version: ~/Tendr/bin/tendr.sh update   (pulls, builds, restarts; goes back if the new one does not start)

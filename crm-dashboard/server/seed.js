@@ -32,7 +32,7 @@ const articles = [
   ['Fixing sign-in link problems', 'access', 'published', false], ['Webhook retries and backoff', 'integration', 'published', false],
 ];
 
-/** Fictional sample data (everything flagged sample=true, removable from Settings). */
+/** Fictional sample data for the current business (everything flagged sample=true, removable from Settings). */
 export async function seedSample(byUserId = null) {
   if (await one("SELECT 1 FROM meta WHERE key='sample_seeded'")) return false;
   let r = 7;
@@ -42,10 +42,10 @@ export async function seedSample(byUserId = null) {
     for (const [name, title, role, seed] of staff) {
       const email = name.toLowerCase().normalize('NFD').replace(/[^a-z ]/g, '').replace(' ', '.') + '@sample.tendr';
       uids.push((await c.one(`INSERT INTO users (name,email,role,title,seed,sample) VALUES ($1,$2,$3,$4,$5,true)
-        ON CONFLICT ((lower(email))) DO UPDATE SET name=EXCLUDED.name RETURNING id`, [name, email, role, title, seed])).id);
+        ON CONFLICT (tenant_id, (lower(email))) DO UPDATE SET name=EXCLUDED.name RETURNING id`, [name, email, role, title, seed])).id);
     }
     const tids = [];
-    for (const [n, d] of teams) tids.push((await c.one('INSERT INTO teams (name, description) VALUES ($1,$2) ON CONFLICT (name) DO UPDATE SET name=EXCLUDED.name RETURNING id', [n, d])).id);
+    for (const [n, d] of teams) tids.push((await c.one('INSERT INTO teams (name, description) VALUES ($1,$2) ON CONFLICT (tenant_id, name) DO UPDATE SET name=EXCLUDED.name RETURNING id', [n, d])).id);
     const cids = [];
     for (const [i, n] of companies.entries()) {
       cids.push((await c.one('INSERT INTO companies (name, industry, email, phone, sample) VALUES ($1,$2,$3,$4,true) RETURNING id',
@@ -88,7 +88,7 @@ export async function seedSample(byUserId = null) {
       await c.q('INSERT INTO articles (title, body, category, status, pinned, owner_id, sample) VALUES ($1,$2,$3,$4,$5,$6,true)',
         [t, `Step-by-step guide: ${t.toLowerCase()}.`, cat, s, p, uids[(i * 2) % uids.length]]);
     }
-    await c.q("INSERT INTO meta (key, value) VALUES ('sample_seeded', now()::text) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value");
+    await c.q("INSERT INTO meta (key, value) VALUES ('sample_seeded', now()::text) ON CONFLICT (tenant_id, key) DO UPDATE SET value=EXCLUDED.value");
   });
   return true;
 }

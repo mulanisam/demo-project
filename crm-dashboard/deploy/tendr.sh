@@ -42,7 +42,7 @@ start() {
     exec nohup "$NODE" server/index.js) >> "$LOGS/tendr.log" 2>&1 < /dev/null &
   echo $! > "$RUN/tendr.pid"
   for _ in $(seq 1 30); do
-    healthy && { echo "$(stamp) Tendr is up: http://127.0.0.1:$PORT (public $(grep '^APP_URL=' "$ENVFILE" | cut -d= -f2-))"; return 0; }
+    healthy && { echo "$(stamp) Tendr is up: http://127.0.0.1:$PORT (public $(grep '^APP_URL=' "$ENVFILE" | cut -d= -f2- | tr -d "'"))"; return 0; }
     alive || { echo "$(stamp) Tendr stopped while starting; see $LOGS/tendr.log"; tail -20 "$LOGS/tendr.log"; return 1; }
     sleep 1
   done

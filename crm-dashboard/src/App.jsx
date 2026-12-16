@@ -13,6 +13,8 @@ import Insights from './pages/Insights.jsx';
 import Clients from './pages/Clients.jsx';
 import Knowledge from './pages/Knowledge.jsx';
 import Settings from './pages/Settings.jsx';
+import Console from './pages/Console.jsx';
+import { Landing, Onboarding } from './pages/Public.jsx';
 import { goTo, PREVIEW } from './nav.js';
 
 const routes = [
@@ -24,7 +26,7 @@ const routes = [
 ];
 const readRoute = () => {
   const [, r, id] = (window.location.hash || '#/cases').split('/');
-  return { page: [...routes.map((x) => x.value), 'settings'].includes(r) ? r : 'cases', id: id ? (isNaN(id) ? id : Number(id)) : undefined };
+  return { page: [...routes.map((x) => x.value), 'settings', 'console'].includes(r) ? r : 'cases', id: id ? (isNaN(id) ? id : Number(id)) : undefined };
 };
 
 export default function App() {
@@ -43,18 +45,30 @@ export default function App() {
     return () => window.removeEventListener('tendr:notify', on);
   }, [notify]);
 
-  useEffect(() => {
+  const [pending, setPending] = useState(null); // signed in, but no business yet
+  const loadMe = useCallback(() => {
     fetch('/api/me', { credentials: 'same-origin' })
-      .then(async (r) => (r.ok ? setMe({ ...(await r.json()).user, accountUrl: undefined }) : setMe(null)))
+      .then(async (r) => {
+        if (!r.ok) return setMe(null);
+        const j = await r.json();
+        if (j.pending) { setPending({ ...j.pending, platform: j.platform }); return setMe(null); }
+        setPending(null); setMe({ ...j.user, platform: j.platform, subscription: j.subscription });
+      })
       .catch(() => setMe(null));
   }, []);
+  useEffect(() => { loadMe(); }, [loadMe]);
+  const [hash, setHash] = useState(window.location.hash);
+  useEffect(() => { const on = () => setHash(window.location.hash); window.addEventListener('hashchange', on); return () => window.removeEventListener('hashchange', on); }, []);
 
-  if (me === undefined) return <div className="boot"><span className="spinner" aria-label="Loading" /></div>;
-  if (me === null) return <SignIn />;
+  if (me === undefined && !pending) return <div className="boot"><span className="spinner" aria-label="Loading" /></div>;
+  const toastEl = toast && <Toast key={toast.k} msg={toast.msg} kind={toast.kind} onDone={() => setToast(null)} />;
+  if (pending && pending.platform && hash.startsWith('#/console')) return <><ConsoleOnly theme={theme} notify={notify} />{toastEl}</>;
+  if (pending) return <Onboarding pending={pending} platform={pending.platform} onDone={() => { setMe(undefined); setPending(null); loadMe(); }} />;
+  if (me === null) return PREVIEW ? <SignIn /> : <Landing />;
   return (
     <StoreProvider me={me} setMe={setMe} notify={notify}>
       <Shell theme={theme} setTheme={setTheme} notify={notify} />
-      {toast && <Toast key={toast.k} msg={toast.msg} kind={toast.kind} onDone={() => setToast(null)} />}
+      {toastEl}
     </StoreProvider>
   );
 }
@@ -142,6 +156,8 @@ function Shell({ theme, setTheme, notify }) {
             items={[
               { label: `${s.me.name} · ${s.me.role}`, onClick: () => go('settings') },
               { label: 'Settings', onClick: () => go('settings') },
+              s.can('admin') && s.me.subscription && { label: 'Subscription', onClick: () => go('settings', 'subscription') },
+              s.me.platform && { label: 'Super admin console', onClick: () => go('console') },
               { label: 'Change password', onClick: () => { goTo('/auth/login?action=password&next=' + encodeURIComponent('/#/settings')); } },
               { label: 'Sign out', danger: true, onClick: () => { goTo('/auth/logout'); } },
             ]} />
@@ -152,12 +168,14 @@ function Shell({ theme, setTheme, notify }) {
         <Rail collapsed={collapsed} setCollapsed={setCollapsed} theme={theme} toggleTheme={toggleTheme}
           onNew={() => setNewCase(true)} onSearch={() => setSearchOpen(true)} go={go} canAdd={s.can('agent')} />
         <main id="main" ref={pageRef}>
+          <PlanBanner sub={s.me.subscription} admin={s.can('admin')} go={go} />
           {route.page === 'cases' && <Cases key="cases" {...props} />}
           {route.page === 'journeys' && <Journeys key={'j' + (route.id || '')} {...props} />}
           {route.page === 'clients' && <Clients key={'c' + (route.id || '')} {...props} />}
           {route.page === 'knowledge' && <Knowledge key="k" {...props} />}
           {route.page === 'insights' && <Insights key="insights" {...props} />}
           {route.page === 'settings' && <Settings key="settings" {...props} />}
+          {route.page === 'console' && (s.me.platform ? <Console key="console" notify={notify} /> : <Cases key="cases" {...props} />)}
         </main>
       </div>
 
@@ -289,5 +307,37 @@ function PreviewBar() {
       <span><b>Preview</b> with sample data. Everything works; your changes stay in this browser only.</span>
       <button onClick={() => import('./preview/mock.js').then((m) => m.resetPreview())}>Reset preview</button>
     </div>
+  );
+}
+
+/** Trial days left, payment due or read-only: one calm line above every page. */
+function PlanBanner({ sub, admin, go }) {
+  if (!sub) return null;
+  const { status: st } = sub;
+  let msg = null; let warn = false;
+  if (st === 'TRIAL' && sub.trialDaysLeft <= 7) msg = `Free trial: ${sub.trialDaysLeft} day${sub.trialDaysLeft === 1 ? '' : 's'} left.`;
+  if (st === 'PAST_DUE') { warn = true; msg = `Your renewal is due. Tendr becomes read-only in ${sub.graceDaysLeft} day${sub.graceDaysLeft === 1 ? '' : 's'}.`; }
+  if (st === 'READ_ONLY') { warn = true; msg = 'Your subscription has ended. Tendr is read-only: you can see and export, but not add or change.'; }
+  if (!msg) return null;
+  return (
+    <div className={`plan-banner ${warn ? 'warn' : ''}`} role="status">
+      <span>{msg}</span>
+      {admin ? <button className="btn-ghost sm" onClick={() => go('settings', 'subscription')}>Choose a plan</button> : <small>Ask your Tendr admin to renew.</small>}
+    </div>
+  );
+}
+
+/** Super admin console for an owner sign-in that has no business of its own. */
+function ConsoleOnly({ theme, notify }) {
+  useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
+  return (
+    <>
+      <header className="topbar">
+        <a className="brand" href="#/console"><span className="brand-mark"><Ic.Logo /></span>tendr</a>
+        <span />
+        <div className="top-actions"><a className="btn-ghost" href="/auth/logout">Sign out</a></div>
+      </header>
+      <div className="shell"><main id="main"><Console notify={notify} /></main></div>
+    </>
   );
 }

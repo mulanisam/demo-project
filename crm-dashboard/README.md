@@ -1,7 +1,16 @@
 # Tendr — support CRM
 
-A support-desk CRM. The screens use React, Vite and GSAP, and a Node/Express server saves everything in PostgreSQL. Sign-in goes through Keycloak.
+A support-desk CRM sold as a service: businesses sign up, get a 14-day free trial and pay for a plan by UPI. The screens use React, Vite and GSAP, and a Node/Express server saves everything in PostgreSQL. Sign-in goes through Keycloak.
 Live at **https://tendr.sohelchicken.in**. It is hosted on the Mac mini next to PoultryBook; see [deploy/README.md](deploy/README.md).
+
+## SaaS
+- **Sign up**: the website lists the plans. *Start free trial* creates a Keycloak sign-in, then the person names their business and becomes its admin.
+- **Separate businesses**: every row carries its business. PostgreSQL row-level security (forced, with a non-owner app role) makes each business see only its own data, and links between rows can't cross businesses.
+- **Plans**: Starter, Growth and Pro, with monthly, quarterly and yearly prices. Each plan has limits on team members and clients, and CSV export is a plan feature. Prices are editable in the console.
+- **Paying**: Settings → Subscription shows a UPI QR. The admin types the UTR, the platform owner confirms it in the console, and a GST invoice is made. The invoice can be printed or saved as a PDF.
+- **Lifecycle**: trial → active → payment due (7 days' grace, with a banner) → read-only (can see and export, not change).
+- **Super admin console** (`/#/console`): all businesses, payments to confirm or reject, and plans and prices.
+- **Traffic**: Node cluster workers, shared rate limits in Valkey, a pooled database with statement timeouts, and per-business indexes.
 
 ## What it does
 - **Cases**: a kanban board (New → Working → Waiting on client → Resolved).
@@ -25,7 +34,7 @@ Live at **https://tendr.sohelchicken.in**. It is hosted on the Mac mini next to 
 - Search with `/`, a bell for late cases and recent activity, light and dark themes, and phone layouts.
 
 Roles: **viewer** (read only) < **agent** (create and edit) < **manager** (also delete) < **admin** (also people, teams and sample data).
-The first person to sign in becomes admin.
+Whoever signs a business up is its admin.
 
 ## Motion
 GSAP: staggered page reveals, Flip when a card moves column, a gliding pill highlight, count-ups, charts that draw themselves, connectors that draw in, avatar pops, modals and menus that spring open, and the sign-in orbs.
@@ -36,7 +45,9 @@ When the visitor's system asks for reduced motion, the animations are reduced.
 server/index.js     Express: /auth (Keycloak code flow + PKCE), /api (cases, steps, comments, clients, contacts,
                     articles, teams, users, reports, activity, CSV export), serves dist/
 server/keycloak.js  OIDC + Keycloak admin API (users and passwords)
-server/db.js        PostgreSQL pool and migrations
+server/db.js        PostgreSQL pool, per-request business scope (row-level security), migrations
+server/billing.js   plans, trial and renewals, UPI payments, GST invoices
+server/ratelimit.js rate limits shared through Valkey
 server/seed.js      sample data (marked as sample, removable in Settings > Data)
 src/                React screens (store.jsx talks to /api)
 deploy/             Mac mini hosting (PoultryBook pattern)
@@ -46,7 +57,7 @@ deploy/             Mac mini hosting (PoultryBook pattern)
 You need PostgreSQL and a Keycloak realm (`deploy/setup-keycloak.sh` can make one).
 ```bash
 npm install && npm run build
-DATABASE_URL=postgres://tendr:pw@127.0.0.1:5432/tendr APP_URL=http://localhost:5190 \
+DATABASE_URL=postgres://tendr_app:pw@127.0.0.1:5432/tendr MIGRATE_DATABASE_URL=postgres://tendr:pw@127.0.0.1:5432/tendr APP_URL=http://localhost:5190 \
 KEYCLOAK_ISSUER=http://localhost:8181/realms/tendr KEYCLOAK_CLIENT_SECRET=... npm start
 ```
 `npm run dev` serves the screens alone on :5173 (without the API).

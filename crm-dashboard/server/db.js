@@ -1,26 +1,52 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import pg from 'pg';
 
-// timestamptz → JS Date (default); numeric → number
+// timestamptz → JS Date (default); numeric and bigint → number; date → 'YYYY-MM-DD'
 pg.types.setTypeParser(1700, (v) => (v == null ? null : Number(v)));
 pg.types.setTypeParser(20, (v) => (v == null ? null : Number(v)));
+pg.types.setTypeParser(1082, (v) => v);
 
-export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL || 'postgres://tendr@127.0.0.1:5432/tendr', max: 10 });
+export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL || 'postgres://tendr@127.0.0.1:5432/tendr', max: Number(process.env.PG_POOL_SIZE || 10),
+  statement_timeout: 15000, idle_in_transaction_session_timeout: 30000 });
 export const STEP_COUNT = 18;
 
-export const q = async (sql, params = []) => (await pool.query(sql, params)).rows;
-export const one = async (sql, params = []) => (await pool.query(sql, params)).rows[0];
+// Every business's rows carry tenant_id and the database itself only shows a connection the rows of
+// the business it works for (row-level security, FORCEd so it holds for the table owner too):
+//   withTenant(id, fn)  fn's queries see that business only
+//   withPlatform(fn)    the platform's own work (sign-in lookup, super admin console, renewals): all businesses
+// Outside both, business tables show nothing.
+const als = new AsyncLocalStorage();
+const h = (c) => ({ q: async (s, p = []) => (await c.query(s, p)).rows, one: async (s, p = []) => (await c.query(s, p)).rows[0] });
 
-/** Run fn(client) in a transaction; client has q/one helpers. */
-export async function tx(fn) {
+async function scoped(tenant, platform, fn) {
   const c = await pool.connect();
-  const h = { q: async (s, p = []) => (await c.query(s, p)).rows, one: async (s, p = []) => (await c.query(s, p)).rows[0] };
-  try { await c.query('BEGIN'); const r = await fn(h); await c.query('COMMIT'); return r; }
+  try {
+    await c.query("SELECT set_config('app.tenant_id', $1, false), set_config('app.platform', $2, false)", [tenant == null ? '' : String(tenant), platform ? 'on' : '']);
+    return await als.run({ c, tenant }, fn);
+  } finally {
+    await c.query("SELECT set_config('app.tenant_id', '', false), set_config('app.platform', '', false)").catch(() => {});
+    c.release();
+  }
+}
+export const withTenant = (tenant, fn) => scoped(tenant, false, fn);
+export const withPlatform = (fn) => scoped(null, true, fn);
+export const currentTenant = () => als.getStore()?.tenant ?? null;
+
+const run = (sql, params) => { const st = als.getStore(); return (st ? st.c : pool).query(sql, params); };
+export const q = async (sql, params = []) => (await run(sql, params)).rows;
+export const one = async (sql, params = []) => (await run(sql, params)).rows[0];
+
+/** Run fn(client) in a transaction on the current scope's connection (or a fresh one); client has q/one helpers. */
+export async function tx(fn) {
+  const st = als.getStore();
+  const c = st ? st.c : await pool.connect();
+  try { await c.query('BEGIN'); const r = await fn(h(c)); await c.query('COMMIT'); return r; }
   catch (e) { await c.query('ROLLBACK'); throw e; }
-  finally { c.release(); }
+  finally { if (!st) c.release(); }
 }
 
 export async function log(userId, entity, entityId, action, detail = '') {
-  await pool.query('INSERT INTO activity (user_id, entity, entity_id, action, detail) VALUES ($1,$2,$3,$4,$5)',
+  await run('INSERT INTO activity (user_id, entity, entity_id, action, detail) VALUES ($1,$2,$3,$4,$5)',
     [userId ?? null, entity, entityId ?? null, action, String(detail).slice(0, 300)]);
 }
 
@@ -93,14 +119,133 @@ const MIGRATIONS = [
    );
    CREATE INDEX activity_entity ON activity (entity, entity_id);
    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
+
+  // ---- 2: many businesses (SaaS), plans, subscriptions, UPI payments, invoices ----
+  `CREATE TABLE tenants (
+     id SERIAL PRIMARY KEY, name TEXT NOT NULL,
+     status TEXT NOT NULL DEFAULT 'TRIAL' CHECK (status IN ('TRIAL','ACTIVE','PAST_DUE','READ_ONLY','CLOSED')),
+     phone TEXT NOT NULL DEFAULT '', onboarding JSONB NOT NULL DEFAULT '{}', created_by_sub TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+   );
+   CREATE FUNCTION current_tenant() RETURNS int LANGUAGE sql STABLE AS $f$ SELECT nullif(current_setting('app.tenant_id', true), '')::int $f$;
+   CREATE FUNCTION is_platform() RETURNS boolean LANGUAGE sql STABLE AS $f$ SELECT coalesce(current_setting('app.platform', true), '') = 'on' $f$;
+
+   -- what was here before becomes the first business
+   INSERT INTO tenants (name, status) SELECT 'My business', 'ACTIVE' WHERE EXISTS (SELECT 1 FROM users);
+
+   DO $d$ DECLARE t text; BEGIN
+     FOREACH t IN ARRAY ARRAY['users','teams','companies','contacts','cases','case_steps','comments','articles','activity','meta'] LOOP
+       EXECUTE format('ALTER TABLE %I ADD COLUMN tenant_id INT REFERENCES tenants(id) ON DELETE CASCADE', t);
+       EXECUTE format('UPDATE %I SET tenant_id = (SELECT min(id) FROM tenants)', t);
+       EXECUTE format('DELETE FROM %I WHERE tenant_id IS NULL', t);
+       EXECUTE format('ALTER TABLE %I ALTER COLUMN tenant_id SET NOT NULL, ALTER COLUMN tenant_id SET DEFAULT current_tenant()', t);
+     END LOOP;
+   END $d$;
+
+   -- names and emails are unique within a business, not across Tendr
+   DROP INDEX users_email; CREATE UNIQUE INDEX users_email ON users (tenant_id, lower(email));
+   ALTER TABLE teams DROP CONSTRAINT teams_name_key; ALTER TABLE teams ADD UNIQUE (tenant_id, name);
+   ALTER TABLE meta DROP CONSTRAINT meta_pkey; ALTER TABLE meta ADD PRIMARY KEY (tenant_id, key);
+   CREATE INDEX cases_tenant ON cases (tenant_id, status); CREATE INDEX activity_tenant ON activity (tenant_id, id);
+
+   -- links between records only within one business (the database refuses a link to another business's record)
+   ALTER TABLE users ADD UNIQUE (tenant_id, id); ALTER TABLE teams ADD UNIQUE (tenant_id, id); ALTER TABLE companies ADD UNIQUE (tenant_id, id);
+   ALTER TABLE contacts ADD UNIQUE (tenant_id, id); ALTER TABLE cases ADD UNIQUE (tenant_id, id);
+   ALTER TABLE contacts DROP CONSTRAINT contacts_company_id_fkey,
+     ADD FOREIGN KEY (tenant_id, company_id) REFERENCES companies (tenant_id, id) ON DELETE SET NULL (company_id);
+   ALTER TABLE cases DROP CONSTRAINT cases_company_id_fkey, DROP CONSTRAINT cases_contact_id_fkey, DROP CONSTRAINT cases_team_id_fkey,
+     DROP CONSTRAINT cases_owner_id_fkey, DROP CONSTRAINT cases_created_by_fkey,
+     ADD FOREIGN KEY (tenant_id, company_id) REFERENCES companies (tenant_id, id) ON DELETE SET NULL (company_id),
+     ADD FOREIGN KEY (tenant_id, contact_id) REFERENCES contacts (tenant_id, id) ON DELETE SET NULL (contact_id),
+     ADD FOREIGN KEY (tenant_id, team_id) REFERENCES teams (tenant_id, id) ON DELETE SET NULL (team_id),
+     ADD FOREIGN KEY (tenant_id, owner_id) REFERENCES users (tenant_id, id) ON DELETE SET NULL (owner_id),
+     ADD FOREIGN KEY (tenant_id, created_by) REFERENCES users (tenant_id, id) ON DELETE SET NULL (created_by);
+   ALTER TABLE case_steps DROP CONSTRAINT case_steps_case_id_fkey, DROP CONSTRAINT case_steps_assignee_id_fkey,
+     ADD FOREIGN KEY (tenant_id, case_id) REFERENCES cases (tenant_id, id) ON DELETE CASCADE,
+     ADD FOREIGN KEY (tenant_id, assignee_id) REFERENCES users (tenant_id, id) ON DELETE SET NULL (assignee_id);
+   ALTER TABLE comments DROP CONSTRAINT comments_case_id_fkey, DROP CONSTRAINT comments_user_id_fkey,
+     ADD FOREIGN KEY (tenant_id, case_id) REFERENCES cases (tenant_id, id) ON DELETE CASCADE,
+     ADD FOREIGN KEY (tenant_id, user_id) REFERENCES users (tenant_id, id) ON DELETE SET NULL (user_id);
+   ALTER TABLE articles DROP CONSTRAINT articles_owner_id_fkey,
+     ADD FOREIGN KEY (tenant_id, owner_id) REFERENCES users (tenant_id, id) ON DELETE SET NULL (owner_id);
+   ALTER TABLE activity DROP CONSTRAINT activity_user_id_fkey,
+     ADD FOREIGN KEY (tenant_id, user_id) REFERENCES users (tenant_id, id) ON DELETE SET NULL (user_id);
+
+   -- a sign-in that has not made its business yet has a session without a user
+   ALTER TABLE sessions ALTER COLUMN user_id DROP NOT NULL;
+   ALTER TABLE sessions ADD COLUMN sub TEXT, ADD COLUMN email TEXT, ADD COLUMN name TEXT;
+
+   CREATE TABLE plans (
+     code TEXT PRIMARY KEY CHECK (code ~ '^[A-Z][A-Z_]{1,30}$'), name TEXT NOT NULL, blurb TEXT NOT NULL DEFAULT '',
+     monthly BIGINT CHECK (monthly > 0), quarterly BIGINT CHECK (quarterly > 0), yearly BIGINT CHECK (yearly > 0),  -- paise, before GST
+     limits JSONB NOT NULL DEFAULT '{}', features TEXT[] NOT NULL DEFAULT '{}', active BOOLEAN NOT NULL DEFAULT true, sort_order INT NOT NULL DEFAULT 0
+   );
+   INSERT INTO plans (code, name, blurb, monthly, quarterly, yearly, limits, features, sort_order) VALUES
+     ('STARTER', 'Starter', 'For a small desk getting organised', 49900, 139900, 499900, '{"users": 3, "clients": 200}', '{}', 1),
+     ('GROWTH', 'Growth', 'For a growing support team', 129900, 359900, 1299900, '{"users": 10, "clients": 2000}', '{EXPORT}', 2),
+     ('PRO', 'Pro', 'For larger teams and many clients', 299900, 839900, 2999900, '{"users": 50}', '{EXPORT}', 3);
+
+   CREATE TABLE subscriptions (
+     tenant_id INT PRIMARY KEY DEFAULT current_tenant() REFERENCES tenants(id) ON DELETE CASCADE,
+     plan_code TEXT NOT NULL REFERENCES plans(code), period TEXT NOT NULL DEFAULT 'MONTHLY' CHECK (period IN ('MONTHLY','QUARTERLY','YEARLY')),
+     trial_ends_on DATE, paid_until DATE, grace_until DATE, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+   );
+   -- pay by UPI: OPEN (made) -> SUBMITTED (business gave its UTR) -> CONFIRMED (seen in the bank, invoice made) | REJECTED | EXPIRED | CANCELLED
+   CREATE TABLE payments (
+     id SERIAL PRIMARY KEY, tenant_id INT NOT NULL DEFAULT current_tenant() REFERENCES tenants(id) ON DELETE CASCADE,
+     reference TEXT NOT NULL UNIQUE, plan_code TEXT NOT NULL REFERENCES plans(code), period TEXT NOT NULL CHECK (period IN ('MONTHLY','QUARTERLY','YEARLY')),
+     amount_paise BIGINT NOT NULL CHECK (amount_paise > 0),
+     status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN','SUBMITTED','CONFIRMED','REJECTED','EXPIRED','CANCELLED')),
+     utr TEXT CHECK (utr IS NULL OR utr ~ '^[0-9]{12}$'), created_by INT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+     submitted_at TIMESTAMPTZ, decided_at TIMESTAMPTZ, reason TEXT, invoice TEXT
+   );
+   CREATE UNIQUE INDEX payments_utr ON payments (utr) WHERE utr IS NOT NULL AND status IN ('SUBMITTED','CONFIRMED');
+   CREATE TABLE invoice_counter (financial_year TEXT PRIMARY KEY, last_number INT NOT NULL DEFAULT 0);
+   CREATE TABLE invoices (
+     id SERIAL PRIMARY KEY, tenant_id INT NOT NULL DEFAULT current_tenant() REFERENCES tenants(id) ON DELETE CASCADE,
+     number TEXT NOT NULL UNIQUE, invoice_date DATE NOT NULL, plan_code TEXT NOT NULL, period TEXT NOT NULL,
+     amount BIGINT NOT NULL, gst BIGINT NOT NULL, total BIGINT NOT NULL, paid_from DATE NOT NULL, paid_until DATE NOT NULL,
+     payment_ref TEXT, business_name TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+   );
+   INSERT INTO subscriptions (tenant_id, plan_code, paid_until) SELECT id, 'PRO', current_date + 3650 FROM tenants;
+
+   -- the rule that keeps businesses apart
+   DO $d$ DECLARE t text; BEGIN
+     FOREACH t IN ARRAY ARRAY['users','teams','companies','contacts','cases','case_steps','comments','articles','activity','meta','subscriptions','payments','invoices'] LOOP
+       EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY', t);
+       EXECUTE format('CREATE POLICY own_business ON %I USING (tenant_id = current_tenant() OR is_platform()) WITH CHECK (tenant_id = current_tenant() OR is_platform())', t);
+     END LOOP;
+   END $d$;
+   ALTER TABLE tenants ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+   CREATE POLICY own_business ON tenants USING (id = current_tenant() OR is_platform()) WITH CHECK (id = current_tenant() OR is_platform());`,
 ];
 
+/**
+ * Applies new migrations, as the database OWNER (MIGRATE_DATABASE_URL) when given - the running app then
+ * logs in as a role that owns nothing, cannot change tables or rules, and cannot skip row security
+ * (PoultryBook's two roles). Without it, DATABASE_URL does both (fine for one developer's database).
+ */
 export async function migrate() {
-  await pool.query('CREATE TABLE IF NOT EXISTS schema_version (version INT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())');
-  const done = new Set((await q('SELECT version FROM schema_version')).map((r) => r.version));
-  for (let i = 0; i < MIGRATIONS.length; i++) {
-    if (done.has(i + 1)) continue;
-    await tx(async (c) => { await c.q(MIGRATIONS[i]); await c.q('INSERT INTO schema_version (version) VALUES ($1)', [i + 1]); });
-    console.log(`[tendr] database migration ${i + 1} applied`);
-  }
+  const ownerUrl = process.env.MIGRATE_DATABASE_URL;
+  const c = new pg.Client({ connectionString: ownerUrl || process.env.DATABASE_URL || 'postgres://tendr@127.0.0.1:5432/tendr' });
+  await c.connect();
+  try {
+    await c.query("SELECT set_config('app.platform', 'on', false)");
+    await c.query('CREATE TABLE IF NOT EXISTS schema_version (version INT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())');
+    await c.query("SELECT pg_advisory_lock(424242)"); // one migrator at a time
+    const done = new Set((await c.query('SELECT version FROM schema_version')).rows.map((r) => r.version));
+    for (let i = 0; i < MIGRATIONS.length; i++) {
+      if (done.has(i + 1)) continue;
+      try { await c.query('BEGIN'); await c.query(MIGRATIONS[i]); await c.query('INSERT INTO schema_version (version) VALUES ($1)', [i + 1]); await c.query('COMMIT'); }
+      catch (e) { await c.query('ROLLBACK'); throw e; }
+      console.log(`[tendr] database migration ${i + 1} applied`);
+    }
+    if (ownerUrl) {
+      const app = c.escapeIdentifier(decodeURIComponent(new URL(process.env.DATABASE_URL).username));
+      await c.query(`GRANT USAGE ON SCHEMA public TO ${app};
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${app};
+        GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${app};
+        REVOKE INSERT, UPDATE, DELETE ON schema_version FROM ${app};`);
+    }
+    await c.query("SELECT pg_advisory_unlock(424242)");
+  } finally { await c.end(); }
 }
